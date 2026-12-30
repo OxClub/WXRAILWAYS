@@ -1,0 +1,5 @@
+3D models (CC BY 4.0, https://creativecommons.org/licenses/by/4.0/), modified for this game:
+- "Indian Railway Track Terrain (Modular)" by nayan pachori (https://sketchfab.com/nayanpachori19) - bent to the route, ground removed
+- "Indian Train (Interior, Exterior)" by nayan pachori - converted for the game
+- "WAG 9 Indian Locomotive Lowpoly count" by keyframesvisual (https://sketchfab.com/keyframesvisual) - simplified, lettering changed
+Map data (c) OpenStreetMap contributors, ODbL.
