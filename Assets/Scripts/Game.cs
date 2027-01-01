@@ -134,6 +134,7 @@ public class Game : MonoBehaviour
 
     void Start()
     {
+        Application.logMessageReceived += Catch;
         Application.targetFrameRate = 60;
         LoadLine();
         QualitySettings.shadowDistance = 90;
@@ -498,7 +499,7 @@ public class Game : MonoBehaviour
     {
         var mat = new Material(baseMat) { color = Color.white, mainTexture = Resources.Load<Texture2D>(picture) };
         mat.SetFloat("_Glossiness", 0f);
-        mat.mainTexture.anisoLevel = 8;
+        if (mat.mainTexture != null) mat.mainTexture.anisoLevel = 8; // a missing picture must not stop the game
         var holder = new GameObject("board").transform;
         holder.SetParent(parent, false);
         holder.localPosition = p;
@@ -835,6 +836,12 @@ public class Game : MonoBehaviour
         }
     }
 
+    static string firstError;
+    static void Catch(string message, string trace, LogType type)
+    {
+        if (firstError == null && (type == LogType.Exception || type == LogType.Error)) firstError = message + "\n" + trace;
+    }
+
     void OnGUI()
     {
         float k = Screen.height / 720f;
@@ -852,9 +859,9 @@ public class Game : MonoBehaviour
         }
         GUI.DrawTexture(new Rect(20, 20, 140, 140), logo);
         GUI.Label(new Rect(180, 30, 800, 50), "Speed: " + Mathf.RoundToInt(speed * 3.6f) + " km/h");
-        GUI.Label(new Rect(180, 80, 800, 50), pos >= Route ? "Kanyakumari aa gaya!" :
+        GUI.Label(new Rect(180, 80, 800, 50), pos >= Route ? "Reached Kanyakumari!" :
             "Kanyakumari: " + ((Route - pos) / 1000f).ToString("0.0") + " km");
-        GUI.Label(new Rect(180, 130, 800, 50), "Screen ghumao: camera");
+        GUI.Label(new Rect(180, 130, 800, 50), "Drag screen to move camera");
         if (GUI.Button(new Rect(w - 260, 30, 230, 90), "CAMERA"))
         {
             view = (view + 1) % 3;
@@ -864,7 +871,7 @@ public class Game : MonoBehaviour
         if (GUI.Button(new Rect(w - 260, 140, 230, 90), "HORN")) horn.Play();
         // direction can be changed only when the train has stopped
         GUI.enabled = speed < 0.5f;
-        if (GUI.Button(new Rect(w - 260, 250, 230, 90), dir > 0 ? "AAGE >>" : "<< PEECHE")) dir = -dir;
+        if (GUI.Button(new Rect(w - 260, 250, 230, 90), dir > 0 ? "FORWARD >>" : "<< REVERSE")) dir = -dir;
         GUI.enabled = true;
         if (GUI.Button(new Rect(w - 260, 360, 230, 90), "TIME " + warp + "x")) warp = warp >= 4 ? 1 : warp * 2;
         if (view == 0)
@@ -875,6 +882,13 @@ public class Game : MonoBehaviour
         bool b = GUI.RepeatButton(new Rect(40, 560, 260, 130), "BRAKE");
         bool g = GUI.RepeatButton(new Rect(w - 300, 560, 260, 130), "SPEED +");
         if (Event.current.type == EventType.Repaint) { brake = b; gas = g; }
+        if (firstError != null)
+        {
+            GUI.skin.label.fontSize = 22;
+            GUI.color = Color.red;
+            GUI.Label(new Rect(20, 390, w - 40, 160), firstError);
+            GUI.color = Color.white;
+        }
         // a drag that did not start on a button moves the camera
         if (Event.current.type == EventType.MouseDrag && GUIUtility.hotControl == 0)
         {
