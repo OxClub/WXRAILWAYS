@@ -5,6 +5,8 @@ using UnityEngine;
 public class Game : MonoBehaviour
 {
     const float G = 0.5f, Gap = 10f;
+    // width tuning: track and loco slightly wider (close to Indian broad gauge), over-wide coach slimmer
+    const float RailWide = 1.15f, BedWide = 1.2f, LocoWide = 1.15f, CoachWide = 0.8f;
     static Vector2[] line;
     static float Route;
     // real bridge positions (metres from start, length) taken from the map data
@@ -14,6 +16,7 @@ public class Game : MonoBehaviour
     bool gas, brake;
     int view; // 0 = outside, 1 = driver, 2 = inside coach
     GameObject coachLight;
+    Transform outsideShell, inside;
     Material baseMat;
     Texture2D logo;
     readonly Dictionary<Color, Material> mats = new Dictionary<Color, Material>();
@@ -120,6 +123,7 @@ public class Game : MonoBehaviour
         Application.targetFrameRate = 60;
         LoadLine();
         QualitySettings.shadowDistance = 90;
+        QualitySettings.anisotropicFiltering = AnisotropicFiltering.ForceEnable; // sharper track and ground far away
         baseMat = Resources.Load<Material>("Base");
         logo = Resources.Load<Texture2D>("logo");
         var cam = Camera.main;
@@ -134,7 +138,7 @@ public class Game : MonoBehaviour
         RenderSettings.fogEndDistance = 850;
 
         ground = Box(transform, Vector3.zero, new Vector3(2400, 1, 2400), Grass);
-        Paint(ground, Textured(Grass, C(140, 130, 70), 240));   // one tile = 10 m
+        Paint(ground, Textured(Grass, C(140, 130, 70), 60));   // one tile = 40 m
         soilMat = Textured(Soil, C(120, 55, 30), 10);
         BuildTrack();
         BuildScenery();
@@ -145,7 +149,7 @@ public class Game : MonoBehaviour
         BuildSound();
         foreach (Transform t in transform)
             if (t.name == "tree" || t.name == "palm" || t.name == "hill" || t.name == "span" ||
-                t.name == "bush" || t.name == "house" || t.name == "mill")
+                t.name == "bush" || t.name == "grass" || t.name == "rock" || t.name == "house" || t.name == "mill")
                 scenery.Add(t);
     }
 
@@ -159,6 +163,7 @@ public class Game : MonoBehaviour
         for (int i = 0; i < ni; i++) p.tri[i] = r.ReadInt32();
         p.mat = new Material(baseMat) { color = Color.white, mainTexture = Resources.Load<Texture2D>(image) };
         p.mat.SetFloat("_Glossiness", 0.2f);
+        if (p.mat.mainTexture != null) p.mat.mainTexture.anisoLevel = 8;
         return p;
     }
 
@@ -191,9 +196,10 @@ public class Game : MonoBehaviour
             for (int k = 0; k < parts.Length; k++)
             {
                 var src = parts[k];
+                float wide = k == 0 ? RailWide : k == 1 ? BedWide : 1f; // 0 rail, 1 ballast, 2 OHE
                 var v = new Vector3[src.v.Length];
                 for (int i = 0; i < v.Length; i++)
-                    v[i] = Off(n * Tile + src.v[i].z, src.v[i].x, G + src.v[i].y);
+                    v[i] = Off(n * Tile + src.v[i].z, src.v[i].x * wide, G + src.v[i].y);
                 var m = tileMesh[slot, k];
                 m.Clear();
                 m.vertices = v;
@@ -218,7 +224,7 @@ public class Game : MonoBehaviour
                 float d = (station ? 22 : 9) + (float)rnd.NextDouble() * 35;
                 var p = Off(z + (float)rnd.NextDouble() * 10, side * d, G);
                 if (!Clear(p, 7)) continue;
-                if (rnd.Next(3) == 0) Palm(p, rnd); else Tree(p, 0.7f + (float)rnd.NextDouble());
+                if (rnd.Next(3) == 0) Palm(p, rnd); else Tree(p, Rand(rnd, 0.75f, 1.3f), rnd);
             }
         }
         // bushes beside the line
@@ -229,9 +235,19 @@ public class Game : MonoBehaviour
             if (side < 0 && (z < 320 || z > Route - 260)) continue;
             var bp = Off(z, side * (5 + rnd.Next(5)), G);
             if (!Clear(bp, 4)) continue;
-            var b = Node("bush", bp, Quaternion.identity);
-            float s = 0.6f + (float)rnd.NextDouble() * 1.4f;
-            Box(b, new Vector3(0, s * 0.3f, 0), new Vector3(s, s * 0.8f, s), rnd.Next(2) == 0 ? Leaf : Leaf2, PrimitiveType.Sphere);
+            Spawn("bush", "bush" + rnd.Next(1, 3), bp, rnd.Next(360), Rand(rnd, 0.7f, 1.4f));
+        }
+        // grass tufts and a few rocks close to the line
+        for (float z = 0; z < Route; z += 2.5f)
+        {
+            if (NearBridge(z, 8)) continue;
+            int side = rnd.Next(2) == 0 ? -1 : 1;
+            if (side < 0 && (z < 320 || z > Route - 260)) continue;
+            var gp = Off(z, side * Rand(rnd, 3.5f, 9f), G);
+            if (!Clear(gp, 3)) continue;
+            if (rnd.Next(14) == 0) Spawn("rock", "rock" + rnd.Next(1, 3), gp, rnd.Next(360), Rand(rnd, 0.5f, 1.2f));
+            else Spawn("grass", "grass", gp, rnd.Next(360), Rand(rnd, 0.7f, 1.5f))
+                .GetComponent<Renderer>().shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
         }
         // village houses
         for (float z = 320; z < Route - 300; z += 210)
@@ -275,15 +291,17 @@ public class Game : MonoBehaviour
             if (Clear(fp, 80)) Paint(Box(transform, fp, new Vector3(90, 0.06f, 120), Soil), soilMat);
         }
         // hills
-        var cone = ConeMesh();
+        var hillShapes = new[] { HillMesh(31), HillMesh(32), HillMesh(33), HillMesh(34) };
         for (float z = -300; z < Route + 800; z += 160)
             foreach (int side in new[] { -1, 1 })
             {
                 var g = new GameObject("hill", typeof(MeshFilter), typeof(MeshRenderer));
                 g.transform.SetParent(transform, false);
-                g.GetComponent<MeshFilter>().sharedMesh = cone;
+                g.GetComponent<MeshFilter>().sharedMesh = hillShapes[rnd.Next(hillShapes.Length)];
                 float h = 45 + (float)rnd.NextDouble() * 110;
-                g.GetComponent<MeshRenderer>().sharedMaterial = M(rnd.Next(2) == 0 ? C(65, 100, 70) : C(80, 115, 80));
+                g.GetComponent<MeshRenderer>().sharedMaterials = new[] {
+                    M(rnd.Next(2) == 0 ? C(55, 92, 52) : C(72, 108, 60)), M(rnd.Next(2) == 0 ? C(105, 112, 100) : C(92, 105, 88)) };
+                g.transform.rotation = Quaternion.Euler(0, rnd.Next(360), 0);
                 g.transform.position = Off(z, side * (320 + rnd.Next(120)), 0);
                 if (!Clear(g.transform.position, 220)) { Destroy(g); continue; }
                 g.name = "hill";
@@ -306,18 +324,35 @@ public class Game : MonoBehaviour
 
     void Paint(Transform t, Material m) { t.GetComponent<Renderer>().sharedMaterial = m; }
 
-    // grainy texture made in code, so no outside images are needed
+    // value noise that repeats every "cells" steps, so the texture has no visible seams
+    static float Noise(float x, float y, int cells)
+    {
+        int xi = (int)x, yi = (int)y;
+        float tx = x - xi, ty = y - yi;
+        tx = tx * tx * (3 - 2 * tx); ty = ty * ty * (3 - 2 * ty);
+        return Mathf.Lerp(Mathf.Lerp(Hash(xi % cells, yi % cells), Hash((xi + 1) % cells, yi % cells), tx),
+                          Mathf.Lerp(Hash(xi % cells, (yi + 1) % cells), Hash((xi + 1) % cells, (yi + 1) % cells), tx), ty);
+    }
+    static float Hash(int x, int y)
+    {
+        float v = Mathf.Sin(x * 127.1f + y * 311.7f) * 43758.55f;
+        return v - Mathf.Floor(v);
+    }
+
+    // grass / soil texture made in code: big patches, small patches and grain
     Material Textured(Color a, Color b, float tiling)
     {
-        const int n = 128;
-        var tex = new Texture2D(n, n, TextureFormat.RGB24, true) { wrapMode = TextureWrapMode.Repeat };
+        const int n = 256;
+        var tex = new Texture2D(n, n, TextureFormat.RGB24, true) { wrapMode = TextureWrapMode.Repeat, anisoLevel = 8 };
         var rnd = new System.Random(3);
         var px = new Color[n * n];
         for (int y = 0; y < n; y++)
             for (int x = 0; x < n; x++)
             {
-                float patch = Mathf.PerlinNoise(x / 14f, y / 14f);
-                px[y * n + x] = Color.Lerp(a, b, patch * 0.6f + (float)rnd.NextDouble() * 0.5f - 0.1f);
+                float big = Noise(x * 5f / n, y * 5f / n, 5), mid = Noise(x * 19f / n, y * 19f / n, 19);
+                float grain = (float)rnd.NextDouble();
+                var c = Color.Lerp(a, b, Mathf.Clamp01((big - 0.35f) * 1.8f));
+                px[y * n + x] = c * (0.78f + mid * 0.28f + grain * 0.18f);
             }
         tex.SetPixels(px);
         tex.Apply();
@@ -327,43 +362,92 @@ public class Game : MonoBehaviour
         return m;
     }
 
-    Mesh ConeMesh()
+    // every triangle gets its own corners, which gives crisp low-poly shading
+    static void Tri(List<Vector3> v, List<int> t, Vector3 a, Vector3 b, Vector3 c)
     {
-        const int n = 12;
-        var v = new Vector3[n * 3];
-        var tri = new int[n * 3];
-        for (int i = 0; i < n; i++)
-        {
-            float a = i * Mathf.PI * 2 / n, b = (i + 1) * Mathf.PI * 2 / n;
-            v[i * 3] = new Vector3(Mathf.Cos(a), 0, Mathf.Sin(a));
-            v[i * 3 + 1] = Vector3.up;
-            v[i * 3 + 2] = new Vector3(Mathf.Cos(b), 0, Mathf.Sin(b));
-        }
-        for (int i = 0; i < tri.Length; i++) tri[i] = i;
-        var m = new Mesh { vertices = v, triangles = tri };
+        t.Add(v.Count); v.Add(a);
+        t.Add(v.Count); v.Add(b);
+        t.Add(v.Count); v.Add(c);
+    }
+
+    static Mesh Build(List<Vector3> v, params List<int>[] subs)
+    {
+        var m = new Mesh { subMeshCount = subs.Length };
+        m.SetVertices(v);
+        for (int i = 0; i < subs.Length; i++) m.SetTriangles(subs[i], i);
         m.RecalculateNormals();
+        m.RecalculateBounds();
         return m;
     }
 
-    void Tree(Vector3 p, float s)
+    static float Rand(System.Random r, float a, float b) { return a + (float)r.NextDouble() * (b - a); }
+
+    // uneven ridge with several shoulders; submesh 0 = forest slopes, 1 = rocky top
+    Mesh HillMesh(int seed)
     {
-        var t = Node("tree", p, Quaternion.identity);
-        t.localScale = Vector3.one * s;
-        Box(t, new Vector3(0, 1.5f, 0), new Vector3(0.5f, 1.5f, 0.5f), Trunk, PrimitiveType.Cylinder);
-        Box(t, new Vector3(0, 4f, 0), new Vector3(4, 3, 4), Leaf, PrimitiveType.Sphere);
-        Box(t, new Vector3(1, 5.2f, 0.5f), new Vector3(2.8f, 2.4f, 2.8f), Leaf2, PrimitiveType.Sphere);
+        const int n = 20, rings = 6;
+        var rnd = new System.Random(seed);
+        var pts = new Vector3[rings, n];
+        float phase = Rand(rnd, 0, 6.28f);
+        for (int r = 0; r < rings; r++)
+            for (int i = 0; i < n; i++)
+            {
+                float f = r / (float)rings;
+                float a = (i + (r % 2) * 0.5f) * Mathf.PI * 2 / n;
+                float spur = 1 + 0.18f * Mathf.Sin(a * 3 + phase) + Rand(rnd, -0.1f, 0.1f);
+                float rad = (1 - f) * spur;
+                float h = r == 0 ? 0 : Mathf.Pow(f, 1.25f) * (1 + 0.22f * Mathf.Sin(a * 2 + phase)) + Rand(rnd, -0.07f, 0.07f);
+                pts[r, i] = new Vector3(Mathf.Cos(a) * rad, h, Mathf.Sin(a) * rad);
+            }
+        var v = new List<Vector3>();
+        var low = new List<int>();
+        var top = new List<int>();
+        var peak = new Vector3(Rand(rnd, -0.08f, 0.08f), 1.05f, Rand(rnd, -0.08f, 0.08f));
+        for (int r = 0; r < rings; r++)
+            for (int i = 0; i < n; i++)
+            {
+                int j = (i + 1) % n;
+                var tris = r >= rings - 2 ? top : low;
+                if (r == rings - 1) { Tri(v, tris, pts[r, i], peak, pts[r, j]); continue; }
+                Tri(v, tris, pts[r, i], pts[r + 1, i], pts[r, j]);
+                Tri(v, tris, pts[r, j], pts[r + 1, i], pts[r + 1, j]);
+            }
+        return Build(v, low, top);
     }
 
-    void Palm(Vector3 p, System.Random rnd)
+    // trees, palms, bushes, grass and rocks: "Ultimate Nature Pack" by Quaternius (CC0)
+    class Prop { public Mesh mesh; public Material[] mats; }
+    readonly Dictionary<string, Prop> props = new Dictionary<string, Prop>();
+
+    // one shared mesh per model, so thousands of copies stay cheap
+    Transform Spawn(string kind, string model, Vector3 p, float angle, float scale)
     {
-        var t = Node("palm", p, Quaternion.Euler(0, rnd.Next(360), 0));
-        Box(t, new Vector3(0, 4, 0), new Vector3(0.4f, 4, 0.4f), Trunk, PrimitiveType.Cylinder);
-        for (int i = 0; i < 6; i++)
+        Prop prop;
+        if (!props.TryGetValue(model, out prop))
         {
-            var q = Quaternion.Euler(22, i * 60, 0);
-            Box(t, new Vector3(0, 8, 0) + q * new Vector3(0, 0, 1.6f), new Vector3(0.8f, 0.08f, 3.4f), Leaf2).localRotation = q;
+            var parts = LoadModel(model);
+            var join = new CombineInstance[parts.Count];
+            var mats = new Material[parts.Count];
+            for (int i = 0; i < parts.Count; i++)
+            {
+                join[i] = new CombineInstance { mesh = parts[i].mesh, transform = Matrix4x4.identity };
+                mats[i] = parts[i].mat;
+                mats[i].SetFloat("_Glossiness", 0.05f);
+            }
+            var mesh = new Mesh { indexFormat = UnityEngine.Rendering.IndexFormat.UInt32 };
+            mesh.CombineMeshes(join, false, true);
+            props[model] = prop = new Prop { mesh = mesh, mats = mats };
         }
+        var t = Node(kind, p, Quaternion.Euler(0, angle, 0));
+        t.localScale = Vector3.one * scale;
+        t.gameObject.AddComponent<MeshFilter>().sharedMesh = prop.mesh;
+        t.gameObject.AddComponent<MeshRenderer>().sharedMaterials = prop.mats;
+        return t;
     }
+
+    void Tree(Vector3 p, float s, System.Random rnd) { Spawn("tree", "tree" + rnd.Next(1, 5), p, rnd.Next(360), s); }
+
+    void Palm(Vector3 p, System.Random rnd) { Spawn("palm", "palm" + rnd.Next(1, 4), p, rnd.Next(360), Rand(rnd, 0.8f, 1.15f)); }
 
     void BuildBridge()
     {
@@ -372,7 +456,7 @@ public class Game : MonoBehaviour
             float s = Bridges[b, 0], len = Mathf.Max(Bridges[b, 1], 12);
             var t = Node("span", P(s, G), R(s));
             Box(t, new Vector3(0, 0.03f, 0), new Vector3(120, 0.04f, len * 0.8f), Water);
-            foreach (float x in new[] { -2.4f, 2.4f })
+            foreach (float x in new[] { -3f, 3f })
             {
                 Box(t, new Vector3(x, 0.5f, 0), new Vector3(0.35f, 0.9f, len), Steel);
                 for (float k = -len / 2; k <= len / 2; k += 4)
@@ -405,21 +489,26 @@ public class Game : MonoBehaviour
         g.GetComponent<MeshRenderer>().sharedMaterial = font.material;
     }
 
+    // Platform model: "railway platform india style" (CGTrader), own track removed and colours added
+    List<ModelPart> platform;
+
     void Station(float z, string name)
     {
-        var t = Node("station", P(z, G), R(z));
-        Box(t, new Vector3(-5.2f, 0.5f, 0), new Vector3(6, 1, 210), Grey * 0.8f);
-        Box(t, new Vector3(-2.35f, 1.02f, 0), new Vector3(0.3f, 0.05f, 210), Yellow);
-        Box(t, new Vector3(-6, 5.6f, 0), new Vector3(6.5f, 0.25f, 150), C(70, 100, 130));
-        for (float k = -70; k <= 70; k += 14)
+        if (platform == null) platform = LoadModel("station");
+        const float Module = 34.44f, Side = -7.44f; // platform edge ends up 2.35 m left of the track
+        for (int m = 0; m < 6; m++)
         {
-            Box(t, new Vector3(-6, 3.3f, k), new Vector3(0.25f, 4.6f, 0.25f), Steel);
-            Box(t, new Vector3(-5, 5.4f, k + 7), new Vector3(0.2f, 0.1f, 2.5f), Color.white); // tube light
-            Box(t, new Vector3(-7, 1.5f, k + 5), new Vector3(0.7f, 0.15f, 2.4f), Red); // bench
+            float at = z + (m - 2.5f) * Module;
+            var piece = Node("platform", Off(at, Side, G), R(at));
+            Place(piece, platform, 0, 1);
+            foreach (Transform part in piece) part.localPosition = new Vector3(0, 0, -2.09f); // centre the model
+            Box(piece, new Vector3(4.94f, 1.12f, 0), new Vector3(0.3f, 0.05f, Module), Yellow);
         }
-        Box(t, new Vector3(-12, 3, 0), new Vector3(6, 6, 50), Cream);
+        // station building behind the platform
+        var t = Node("station", P(z, G), R(z));
+        Box(t, new Vector3(-16, 3, 0), new Vector3(6, 6, 50), Cream);
         for (float k = -20; k <= 20; k += 5)
-            Box(t, new Vector3(-8.95f, 2.2f, k), new Vector3(0.1f, 2.4f, 1.8f), Dark);
+            Box(t, new Vector3(-12.95f, 2.2f, k), new Vector3(0.1f, 2.4f, 1.8f), Dark);
         var board = Node("board", Off(z + 40, -5, G), R(z + 40));
         Box(board, new Vector3(0, 3.4f, 0), new Vector3(5, 1.4f, 0.12f), Yellow);
         Box(board, new Vector3(0, 2, 0), new Vector3(0.15f, 2, 0.15f), Dark);
@@ -459,13 +548,14 @@ public class Game : MonoBehaviour
         return list;
     }
 
-    void Place(Transform parent, List<ModelPart> model, float height)
+    void Place(Transform parent, List<ModelPart> model, float height, float wide)
     {
         foreach (var p in model)
         {
             var g = new GameObject("part", typeof(MeshFilter), typeof(MeshRenderer));
             g.transform.SetParent(parent, false);
             g.transform.localPosition = new Vector3(0, height, 0);
+            g.transform.localScale = new Vector3(wide, 1, 1);
             g.GetComponent<MeshFilter>().sharedMesh = p.mesh;
             g.GetComponent<MeshRenderer>().sharedMaterial = p.mat;
         }
@@ -475,25 +565,24 @@ public class Game : MonoBehaviour
     void BuildTrain()
     {
         var loco = LoadModel("loco");
-        var coach = LoadModel("coach");
+        // "Exquisite 3D Indian LHB Train Model" by lakshyasharma11052002, CC BY 4.0
+        var lhb = LoadModel("lhb");
         for (int i = 0; i < Coaches; i++)
         {
             var t = Node("car", Vector3.zero, Quaternion.identity);
-            if (i == 0) Place(t, loco, 0.3f);
-            else
-            {
-                Place(t, coach, 2.75f);
-                foreach (float bz in new[] { -7.5f, 7.5f }) // the coach model has no wheels
-                {
-                    Box(t, new Vector3(0, 0.85f, bz), new Vector3(2.1f, 0.35f, 3.6f), Dark);
-                    foreach (float wz in new[] { -1.2f, 1.2f })
-                        foreach (float x in new[] { -0.8f, 0.8f })
-                            Box(t, new Vector3(x, 0.76f, bz + wz), new Vector3(0.92f, 0.06f, 0.92f), Steel, PrimitiveType.Cylinder)
-                                .localRotation = Quaternion.Euler(0, 0, 90);
-                }
-            }
+            if (i == 0) Place(t, loco, 0.3f, LocoWide);
+            else Place(t, lhb, 1.53f, 1); // wheels sit on the rail
             cars[i] = t;
         }
+        // the LHB model has no interior, so the inside view swaps in the older coach
+        outsideShell = new GameObject("outside").transform;
+        outsideShell.SetParent(cars[1], false);
+        for (int i = cars[1].childCount - 1; i >= 0; i--)
+            if (cars[1].GetChild(i) != outsideShell) cars[1].GetChild(i).SetParent(outsideShell, false);
+        inside = new GameObject("inside").transform;
+        inside.SetParent(cars[1], false);
+        Place(inside, LoadModel("coach"), 2.75f, CoachWide);
+        inside.gameObject.SetActive(false);
         coachLight = new GameObject("coachLights");
         coachLight.transform.SetParent(cars[1], false);
         foreach (float z in new[] { -5f, 3f })
@@ -542,7 +631,7 @@ public class Game : MonoBehaviour
             cars[i].SetPositionAndRotation(P(z, G), R(z));
         }
         var at = P(pos, 0);
-        ground.position = new Vector3(Mathf.Floor(at.x / 10f) * 10f, 0, Mathf.Floor(at.z / 10f) * 10f);
+        ground.position = new Vector3(Mathf.Floor(at.x / 40f) * 40f, 0, Mathf.Floor(at.z / 40f) * 40f);
         sky.position = new Vector3(at.x, 0, at.z - 200);
         foreach (var h in blades) h.Rotate(0, 0, 40 * Time.deltaTime);
 
@@ -554,7 +643,10 @@ public class Game : MonoBehaviour
             foreach (var t in scenery)
             {
                 var d = t.position - here;
-                t.gameObject.SetActive(d.x * d.x + d.z * d.z < 900 * 900);
+                // small things are drawn only close by
+                float far = t.name == "grass" ? 160 : t.name == "bush" || t.name == "rock" ? 300 :
+                            t.name == "tree" || t.name == "palm" ? 600 : 900;
+                t.gameObject.SetActive(d.x * d.x + d.z * d.z < far * far);
             }
         }
     }
@@ -563,11 +655,14 @@ public class Game : MonoBehaviour
     {
         var cam = Camera.main.transform;
         coachLight.SetActive(view == 2);
+        inside.gameObject.SetActive(view == 2);
+        outsideShell.gameObject.SetActive(view != 2);
         Camera.main.nearClipPlane = view == 2 ? 0.1f : 0.3f;
+        Camera.main.fieldOfView = view == 1 ? 40 : 55; // narrower lens in the cab, so the track looks wide
         if (view == 1)
         {
-            cam.position = P(pos + 7.6f, G + 3.4f);
-            cam.rotation = R(pos + 7.6f);
+            cam.position = P(pos + 7.6f, G + 3.1f);
+            cam.rotation = R(pos + 7.6f) * Quaternion.Euler(3, 0, 0); // look slightly down at the rails
         }
         else if (view == 2)
         {
@@ -591,13 +686,13 @@ public class Game : MonoBehaviour
         if (view == 1) // simple cab dashboard
         {
             GUI.color = new Color(0.12f, 0.13f, 0.16f);
-            GUI.DrawTexture(new Rect(0, 530, w, 190), Texture2D.whiteTexture);
-            GUI.DrawTexture(new Rect(w * 0.5f - 8, 0, 16, 530), Texture2D.whiteTexture);
+            GUI.DrawTexture(new Rect(0, 610, w, 110), Texture2D.whiteTexture);
+            GUI.DrawTexture(new Rect(0, 0, 18, 610), Texture2D.whiteTexture);     // window pillars at the sides,
+            GUI.DrawTexture(new Rect(w - 18, 0, 18, 610), Texture2D.whiteTexture); // not across the track
             GUI.color = Color.white;
         }
         GUI.DrawTexture(new Rect(20, 20, 140, 140), logo);
         GUI.Label(new Rect(180, 30, 800, 50), "Speed: " + Mathf.RoundToInt(speed * 3.6f) + " km/h");
-        GUI.Label(new Rect(w * 0.5f - 320, 685, 660, 35), "<size=20>Map (c) OpenStreetMap | Models: nayan pachori, keyframesvisual (CC BY 4.0)</size>");
         GUI.Label(new Rect(180, 80, 800, 50), pos >= Route ? "Kanyakumari aa gaya!" :
             "Kanyakumari: " + ((Route - pos) / 1000f).ToString("0.0") + " km");
         if (GUI.Button(new Rect(w - 260, 30, 230, 90), "CAMERA")) view = (view + 1) % 3;
