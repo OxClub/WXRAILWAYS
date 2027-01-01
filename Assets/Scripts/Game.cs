@@ -12,6 +12,20 @@ public class Game : MonoBehaviour
     // real bridge positions (metres from start, length) taken from the map data
     static readonly float[,] Bridges = { {7870,43}, {8680,77}, {12985,13}, {13790,11}, {14025,13}, {15095,12}, {15450,12}, {15750,15} };
     const int Coaches = 8;
+    const float TrackGap = 5.5f;   // second line runs this far to the right
+    const float MinPos = 20f;      // how far back the train can reverse
+    const float StationA = 150f;
+    int dir = 1, warp = 1;         // 1 forward / -1 backward, and time speed-up
+    // camera controlled by dragging the screen
+    float orbitYaw = 149f, orbitTilt = 15f, orbitDist = 26.5f, lookX, lookY;
+    float odometer, lastClack, welcomeAt = 2f;
+    bool arrived;
+    AudioSource rolling, squeal, voice;
+    AudioClip clack;
+    class Walker { public Transform t; public float s, x, phase, pace; }
+    readonly List<Walker> walkers = new List<Walker>();
+    readonly List<GameObject> crowds = new List<GameObject>();
+    readonly List<float> crowdAt = new List<float>();
     float pos = 200f, speed;
     bool gas, brake;
     int view; // 0 = outside, 1 = driver, 2 = inside coach
@@ -127,8 +141,11 @@ public class Game : MonoBehaviour
         baseMat = Resources.Load<Material>("Base");
         logo = Resources.Load<Texture2D>("logo");
         var cam = Camera.main;
-        cam.clearFlags = CameraClearFlags.SolidColor;
-        cam.backgroundColor = C(170, 200, 220);
+        cam.clearFlags = CameraClearFlags.Skybox;
+        cam.backgroundColor = C(205, 213, 221); // haze colour at the horizon of the sky picture
+        var sky = new Material(Resources.Load<Material>("Sky"));
+        sky.mainTexture = Resources.Load<Texture2D>("sky");
+        RenderSettings.skybox = sky;
         cam.farClipPlane = 900;
         cam.fieldOfView = 55;
         RenderSettings.fog = true;
@@ -138,18 +155,22 @@ public class Game : MonoBehaviour
         RenderSettings.fogEndDistance = 850;
 
         ground = Box(transform, Vector3.zero, new Vector3(2400, 1, 2400), Grass);
-        Paint(ground, Textured(Grass, C(140, 130, 70), 60));   // one tile = 40 m
+        var grassMat = new Material(baseMat) { color = Color.white, mainTexture = Resources.Load<Texture2D>("ground") };
+        grassMat.SetFloat("_Glossiness", 0.02f);
+        grassMat.mainTextureScale = new Vector2(300, 300);   // one tile = 8 m
+        grassMat.mainTexture.anisoLevel = 8;
+        Paint(ground, grassMat);
         soilMat = Textured(Soil, C(120, 55, 30), 10);
         BuildTrack();
         BuildScenery();
         BuildBridge();
-        Station(150f, "NAGERCOIL JN");
+        Station(StationA, "NAGERCOIL JN");
         Station(Route - 110f, "KANYAKUMARI");
         BuildTrain();
         BuildSound();
         foreach (Transform t in transform)
             if (t.name == "tree" || t.name == "palm" || t.name == "hill" || t.name == "span" ||
-                t.name == "bush" || t.name == "grass" || t.name == "rock" || t.name == "house" || t.name == "mill")
+                t.name == "bush" || t.name == "grove" || t.name == "grass" || t.name == "rock" || t.name == "house" || t.name == "mill")
                 scenery.Add(t);
     }
 
@@ -169,7 +190,7 @@ public class Game : MonoBehaviour
 
     void BuildTrack()
     {
-        parts = new[] { LoadPart("rail", "railway"), LoadPart("bed", "railway"), LoadPart("ohe", "electric") };
+        parts = new[] { LoadPart("rail", "railway"), LoadPart("bed", "ballast"), LoadPart("ohe", "electric") };
         for (int i = 0; i < Tiles; i++)
         {
             tileAt[i] = int.MinValue;
@@ -197,19 +218,35 @@ public class Game : MonoBehaviour
             {
                 var src = parts[k];
                 float wide = k == 0 ? RailWide : k == 1 ? BedWide : 1f; // 0 rail, 1 ballast, 2 OHE
-                var v = new Vector3[src.v.Length];
-                for (int i = 0; i < v.Length; i++)
-                    v[i] = Off(n * Tile + src.v[i].z, src.v[i].x * wide, G + src.v[i].y);
+                int count = src.v.Length;
+                var v = new Vector3[count * 2];
+                var uv = new Vector2[count * 2];
+                var tris = new int[src.tri.Length * 2];
+                for (int line2 = 0; line2 < 2; line2++)
+                {
+                    for (int i = 0; i < count; i++)
+                    {
+                        v[line2 * count + i] = Off(n * Tile + src.v[i].z, src.v[i].x * wide + line2 * TrackGap, G + src.v[i].y);
+                        uv[line2 * count + i] = k == 1 // ballast: stones mapped from above, one picture = 2 m
+                            ? new Vector2(src.v[i].x * wide / 2f, (Mathf.Repeat(n * Tile, 2f) + src.v[i].z) / 2f)
+                            : src.uv[i];
+                    }
+                    for (int i = 0; i < src.tri.Length; i++) tris[line2 * src.tri.Length + i] = src.tri[i] + line2 * count;
+                }
                 var m = tileMesh[slot, k];
                 m.Clear();
+                m.indexFormat = UnityEngine.Rendering.IndexFormat.UInt32;
                 m.vertices = v;
-                m.uv = src.uv;
-                m.triangles = src.tri;
+                m.uv = uv;
+                m.triangles = tris;
                 m.RecalculateNormals();
                 m.RecalculateBounds();
             }
         }
     }
+
+    // distance from the first line for something on the left (-1) or right (+1) of both lines
+    static float Beside(int side, float d) { return side > 0 ? TrackGap + d : -d; }
 
     void BuildScenery()
     {
@@ -222,7 +259,7 @@ public class Game : MonoBehaviour
                 if (river) continue;
                 bool station = z < 320 || z > Route - 260;
                 float d = (station ? 22 : 9) + (float)rnd.NextDouble() * 35;
-                var p = Off(z + (float)rnd.NextDouble() * 10, side * d, G);
+                var p = Off(z + (float)rnd.NextDouble() * 10, Beside(side, d), G);
                 if (!Clear(p, 7)) continue;
                 if (rnd.Next(3) == 0) Palm(p, rnd); else Tree(p, Rand(rnd, 0.75f, 1.3f), rnd);
             }
@@ -233,21 +270,29 @@ public class Game : MonoBehaviour
             if (NearBridge(z, 8)) continue;
             var side = rnd.Next(2) == 0 ? -1 : 1;
             if (side < 0 && (z < 320 || z > Route - 260)) continue;
-            var bp = Off(z, side * (5 + rnd.Next(5)), G);
+            var bp = Off(z, Beside(side, 5 + rnd.Next(5)), G);
             if (!Clear(bp, 4)) continue;
             Spawn("bush", "bush" + rnd.Next(1, 3), bp, rnd.Next(360), Rand(rnd, 0.7f, 1.4f));
         }
-        // grass tufts and a few rocks close to the line
-        for (float z = 0; z < Route; z += 2.5f)
+        // grass and a few rocks close to the line
+        for (float z = 0; z < Route; z += 2.2f)
         {
             if (NearBridge(z, 8)) continue;
             int side = rnd.Next(2) == 0 ? -1 : 1;
             if (side < 0 && (z < 320 || z > Route - 260)) continue;
-            var gp = Off(z, side * Rand(rnd, 3.5f, 9f), G);
+            var gp = Off(z, Beside(side, Rand(rnd, 3.8f, 9f)), G);
             if (!Clear(gp, 3)) continue;
-            if (rnd.Next(14) == 0) Spawn("rock", "rock" + rnd.Next(1, 3), gp, rnd.Next(360), Rand(rnd, 0.5f, 1.2f));
-            else Spawn("grass", "grass", gp, rnd.Next(360), Rand(rnd, 0.7f, 1.5f))
+            if (rnd.Next(16) == 0) Spawn("rock", "rock" + rnd.Next(1, 3), gp, rnd.Next(360), Rand(rnd, 0.5f, 1.2f));
+            else Card("grass", "grasscard", gp, rnd.Next(360), Rand(rnd, 1.4f, 2.4f), Rand(rnd, 0.45f, 0.85f), 2)
                 .GetComponent<Renderer>().shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+        }
+        // small wooded mounds in the fields
+        for (float z = 380; z < Route - 340; z += 170)
+        {
+            if (NearBridge(z, 60)) continue;
+            var gp = Off(z, Beside(rnd.Next(2) == 0 ? -1 : 1, Rand(rnd, 55f, 100f)), G - 0.8f);
+            float size = Rand(rnd, 0.8f, 1.2f);
+            if (Clear(gp, 35)) Card("grove", "grove", gp, 0, 30 * size, 19 * size, 1);
         }
         // village houses
         for (float z = 320; z < Route - 300; z += 210)
@@ -256,7 +301,7 @@ public class Game : MonoBehaviour
             int side = rnd.Next(2) == 0 ? -1 : 1;
             for (int i = 0; i < 4; i++)
                 {
-                    var hp = Off(z + i * 13, side * (28 + rnd.Next(14)), G);
+                    var hp = Off(z + i * 13, Beside(side, 28 + rnd.Next(14)), G);
                     if (Clear(hp, 15)) House(hp, rnd);
                 }
         }
@@ -277,11 +322,8 @@ public class Game : MonoBehaviour
             }
             blades.Add(hub);
         }
-        // clouds (move with the train)
+        // (clouds come from the sky picture)
         sky = Node("sky", Vector3.zero, Quaternion.identity);
-        for (int i = 0; i < 14; i++)
-            Box(sky, new Vector3((rnd.Next(2) == 0 ? -1 : 1) * (150 + rnd.Next(300)), 130 + rnd.Next(60), rnd.Next(-200, 800)),
-                new Vector3(70, 12, 40), C(240, 242, 245), PrimitiveType.Sphere);
         // red soil fields
         for (float z = 250; z < Route - 300; z += 170)
         {
@@ -291,21 +333,15 @@ public class Game : MonoBehaviour
             if (Clear(fp, 80)) Paint(Box(transform, fp, new Vector3(90, 0.06f, 120), Soil), soilMat);
         }
         // hills
-        var hillShapes = new[] { HillMesh(31), HillMesh(32), HillMesh(33), HillMesh(34) };
-        for (float z = -300; z < Route + 800; z += 160)
+        // shapes come from a terrain model, reduced to a few thousand triangles
+        for (float z = -300; z < Route + 800; z += 260)
             foreach (int side in new[] { -1, 1 })
             {
-                var g = new GameObject("hill", typeof(MeshFilter), typeof(MeshRenderer));
-                g.transform.SetParent(transform, false);
-                g.GetComponent<MeshFilter>().sharedMesh = hillShapes[rnd.Next(hillShapes.Length)];
-                float h = 45 + (float)rnd.NextDouble() * 110;
-                g.GetComponent<MeshRenderer>().sharedMaterials = new[] {
-                    M(rnd.Next(2) == 0 ? C(55, 92, 52) : C(72, 108, 60)), M(rnd.Next(2) == 0 ? C(105, 112, 100) : C(92, 105, 88)) };
-                g.transform.rotation = Quaternion.Euler(0, rnd.Next(360), 0);
-                g.transform.position = Off(z, side * (320 + rnd.Next(120)), 0);
-                if (!Clear(g.transform.position, 220)) { Destroy(g); continue; }
-                g.name = "hill";
-                g.transform.localScale = new Vector3(170, h, 190);
+                var at = Off(z, side * (330 + rnd.Next(100)), 0);
+                if (!Clear(at, 200)) continue;
+                float turn = R(z).eulerAngles.y + 90 * side; // long side runs along the line
+                var hill = Spawn("hill", "mountain" + rnd.Next(1, 4), at, turn, 1);
+                hill.localScale = new Vector3(Rand(rnd, 170, 220), Rand(rnd, 60, 150), Rand(rnd, 200, 240));
             }
     }
 
@@ -362,58 +398,7 @@ public class Game : MonoBehaviour
         return m;
     }
 
-    // every triangle gets its own corners, which gives crisp low-poly shading
-    static void Tri(List<Vector3> v, List<int> t, Vector3 a, Vector3 b, Vector3 c)
-    {
-        t.Add(v.Count); v.Add(a);
-        t.Add(v.Count); v.Add(b);
-        t.Add(v.Count); v.Add(c);
-    }
-
-    static Mesh Build(List<Vector3> v, params List<int>[] subs)
-    {
-        var m = new Mesh { subMeshCount = subs.Length };
-        m.SetVertices(v);
-        for (int i = 0; i < subs.Length; i++) m.SetTriangles(subs[i], i);
-        m.RecalculateNormals();
-        m.RecalculateBounds();
-        return m;
-    }
-
     static float Rand(System.Random r, float a, float b) { return a + (float)r.NextDouble() * (b - a); }
-
-    // uneven ridge with several shoulders; submesh 0 = forest slopes, 1 = rocky top
-    Mesh HillMesh(int seed)
-    {
-        const int n = 20, rings = 6;
-        var rnd = new System.Random(seed);
-        var pts = new Vector3[rings, n];
-        float phase = Rand(rnd, 0, 6.28f);
-        for (int r = 0; r < rings; r++)
-            for (int i = 0; i < n; i++)
-            {
-                float f = r / (float)rings;
-                float a = (i + (r % 2) * 0.5f) * Mathf.PI * 2 / n;
-                float spur = 1 + 0.18f * Mathf.Sin(a * 3 + phase) + Rand(rnd, -0.1f, 0.1f);
-                float rad = (1 - f) * spur;
-                float h = r == 0 ? 0 : Mathf.Pow(f, 1.25f) * (1 + 0.22f * Mathf.Sin(a * 2 + phase)) + Rand(rnd, -0.07f, 0.07f);
-                pts[r, i] = new Vector3(Mathf.Cos(a) * rad, h, Mathf.Sin(a) * rad);
-            }
-        var v = new List<Vector3>();
-        var low = new List<int>();
-        var top = new List<int>();
-        var peak = new Vector3(Rand(rnd, -0.08f, 0.08f), 1.05f, Rand(rnd, -0.08f, 0.08f));
-        for (int r = 0; r < rings; r++)
-            for (int i = 0; i < n; i++)
-            {
-                int j = (i + 1) % n;
-                var tris = r >= rings - 2 ? top : low;
-                if (r == rings - 1) { Tri(v, tris, pts[r, i], peak, pts[r, j]); continue; }
-                Tri(v, tris, pts[r, i], pts[r + 1, i], pts[r, j]);
-                Tri(v, tris, pts[r, j], pts[r + 1, i], pts[r + 1, j]);
-            }
-        return Build(v, low, top);
-    }
 
     // trees, palms, bushes, grass and rocks: "Ultimate Nature Pack" by Quaternius (CC0)
     class Prop { public Mesh mesh; public Material[] mats; }
@@ -445,7 +430,45 @@ public class Game : MonoBehaviour
         return t;
     }
 
-    void Tree(Vector3 p, float s, System.Random rnd) { Spawn("tree", "tree" + rnd.Next(1, 5), p, rnd.Next(360), s); }
+    // flat photo cut-outs: two crossed cards (trees, grass) or one card that turns to the camera (groves)
+    Transform Card(string kind, string picture, Vector3 p, float angle, float width, float height, int cards)
+    {
+        Prop prop;
+        string key = picture + cards;
+        if (!props.TryGetValue(key, out prop))
+        {
+            var v = new List<Vector3>();
+            var uv = new List<Vector2>();
+            var tri = new List<int>();
+            for (int c = 0; c < cards; c++)
+            {
+                var side = Quaternion.Euler(0, c * 180f / cards, 0) * Vector3.right * 0.5f;
+                int n = v.Count;
+                v.Add(-side); v.Add(-side + Vector3.up); v.Add(side + Vector3.up); v.Add(side);
+                uv.Add(new Vector2(0, 0)); uv.Add(new Vector2(0, 1)); uv.Add(new Vector2(1, 1)); uv.Add(new Vector2(1, 0));
+                tri.AddRange(new[] { n, n + 1, n + 2, n, n + 2, n + 3, n, n + 2, n + 1, n, n + 3, n + 2 }); // both faces
+            }
+            var mesh = new Mesh();
+            mesh.SetVertices(v);
+            mesh.SetUVs(0, uv);
+            mesh.SetTriangles(tri, 0);
+            var normals = new Vector3[v.Count];
+            for (int i = 0; i < normals.Length; i++) normals[i] = Vector3.up; // same light on both faces
+            mesh.normals = normals;
+            mesh.RecalculateBounds();
+            var tex = Resources.Load<Texture2D>(picture);
+            tex.wrapMode = TextureWrapMode.Clamp;
+            var mat = new Material(Resources.Load<Material>("Cutout")) { mainTexture = tex, enableInstancing = true };
+            props[key] = prop = new Prop { mesh = mesh, mats = new[] { mat } };
+        }
+        var t = Node(kind, p, Quaternion.Euler(0, angle, 0));
+        t.localScale = new Vector3(width, height, width);
+        t.gameObject.AddComponent<MeshFilter>().sharedMesh = prop.mesh;
+        t.gameObject.AddComponent<MeshRenderer>().sharedMaterials = prop.mats;
+        return t;
+    }
+
+    void Tree(Vector3 p, float s, System.Random rnd) { Card("tree", "leaftree" + rnd.Next(1, 4), p, rnd.Next(360), 7.5f * s, 7.5f * s, 2); }
 
     void Palm(Vector3 p, System.Random rnd) { Spawn("palm", "palm" + rnd.Next(1, 4), p, rnd.Next(360), Rand(rnd, 0.8f, 1.15f)); }
 
@@ -455,8 +478,8 @@ public class Game : MonoBehaviour
         {
             float s = Bridges[b, 0], len = Mathf.Max(Bridges[b, 1], 12);
             var t = Node("span", P(s, G), R(s));
-            Box(t, new Vector3(0, 0.03f, 0), new Vector3(120, 0.04f, len * 0.8f), Water);
-            foreach (float x in new[] { -3f, 3f })
+            Box(t, new Vector3(TrackGap / 2, 0.03f, 0), new Vector3(120, 0.04f, len * 0.8f), Water);
+            foreach (float x in new[] { -3f, TrackGap + 3f })
             {
                 Box(t, new Vector3(x, 0.5f, 0), new Vector3(0.35f, 0.9f, len), Steel);
                 for (float k = -len / 2; k <= len / 2; k += 4)
@@ -464,29 +487,100 @@ public class Game : MonoBehaviour
                 Box(t, new Vector3(x, 1.85f, 0), new Vector3(0.15f, 0.12f, len), Grey);
             }
         }
-        Sign(Off(Bridges[1, 0] - 80, -5, G), "BRIDGE\nAAGE HAI");
+        var at = Bridges[1, 0] - 80;
+        var sign = Node("sign", Off(at, -5, G), R(at));
+        Box(sign, new Vector3(0, 1.2f, 0), new Vector3(0.15f, 2.4f, 0.15f), Dark);
+        Board(sign, "board_bridge", new Vector3(0, 3f, 0), 0, 3.2f);
     }
 
-    void Sign(Vector3 p, string text)
+    // a two-sided board showing a picture; width is in metres, height is half of it
+    void Board(Transform parent, string picture, Vector3 p, float turn, float width)
     {
-        var t = Node("sign", p, R(Bridges[1, 0] - 80));
-        Box(t, new Vector3(0, 1.2f, 0), new Vector3(0.15f, 2.4f, 0.15f), Dark);
-        Box(t, new Vector3(0, 3f, 0), new Vector3(3.6f, 1.6f, 0.12f), Yellow);
-        Label(t, text, new Vector3(0, 3f, -0.08f), Quaternion.identity, 0.09f);
+        var mat = new Material(baseMat) { color = Color.white, mainTexture = Resources.Load<Texture2D>(picture) };
+        mat.SetFloat("_Glossiness", 0f);
+        mat.mainTexture.anisoLevel = 8;
+        var holder = new GameObject("board").transform;
+        holder.SetParent(parent, false);
+        holder.localPosition = p;
+        holder.localRotation = Quaternion.Euler(0, turn, 0);
+        foreach (int face in new[] { 0, 180 })
+        {
+            var q = Box(holder, Quaternion.Euler(0, face, 0) * new Vector3(0, 0, -0.07f), new Vector3(width, width / 2, 1), Color.white, PrimitiveType.Quad);
+            q.localRotation = Quaternion.Euler(0, face, 0);
+            Paint(q, mat);
+        }
+        Box(holder, Vector3.zero, new Vector3(width + 0.1f, width / 2 + 0.1f, 0.12f), Dark);
     }
 
-    void Label(Transform parent, string text, Vector3 p, Quaternion r, float size)
+    // simple passenger built from basic shapes, merged into one mesh per colour set
+    Prop Person(Color shirt, Color lower, Color skin, bool sari)
     {
-        var g = new GameObject("text", typeof(MeshRenderer), typeof(TextMesh));
-        g.transform.SetParent(parent, false);
-        g.transform.localPosition = p;
-        g.transform.localRotation = r;
-        var font = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
-        var tm = g.GetComponent<TextMesh>();
-        tm.font = font; tm.text = text; tm.fontSize = 60; tm.characterSize = size;
-        tm.anchor = TextAnchor.MiddleCenter; tm.alignment = TextAlignment.Center;
-        tm.color = Color.black;
-        g.GetComponent<MeshRenderer>().sharedMaterial = font.material;
+        var shapes = new Dictionary<PrimitiveType, Mesh>();
+        foreach (var type in new[] { PrimitiveType.Cube, PrimitiveType.Sphere, PrimitiveType.Cylinder })
+        {
+            var g = GameObject.CreatePrimitive(type);
+            shapes[type] = g.GetComponent<MeshFilter>().sharedMesh;
+            Destroy(g);
+        }
+        var groups = new Dictionary<Color, List<CombineInstance>>();
+        System.Action<PrimitiveType, Color, Vector3, Vector3> add = (type, c, p, size) =>
+        {
+            if (!groups.ContainsKey(c)) groups[c] = new List<CombineInstance>();
+            groups[c].Add(new CombineInstance { mesh = shapes[type], transform = Matrix4x4.TRS(p, Quaternion.identity, size) });
+        };
+        foreach (int d in new[] { -1, 1 })
+        {
+            if (!sari) add(PrimitiveType.Cube, lower, new Vector3(d * 0.11f, 0.43f, 0), new Vector3(0.17f, 0.86f, 0.19f));
+            add(PrimitiveType.Cube, shirt, new Vector3(d * 0.28f, 1.17f, 0), new Vector3(0.1f, 0.6f, 0.13f));
+        }
+        if (sari) add(PrimitiveType.Cylinder, shirt, new Vector3(0, 0.46f, 0), new Vector3(0.42f, 0.46f, 0.32f));
+        add(PrimitiveType.Cube, shirt, new Vector3(0, 1.19f, 0), new Vector3(0.44f, 0.64f, 0.25f));
+        add(PrimitiveType.Sphere, skin, new Vector3(0, 1.67f, 0), new Vector3(0.27f, 0.3f, 0.27f));
+        add(PrimitiveType.Sphere, Dark, new Vector3(0, 1.77f, -0.03f), new Vector3(0.29f, 0.18f, 0.29f));
+        var join = new List<CombineInstance>();
+        var mat = new List<Material>();
+        foreach (var pair in groups)
+        {
+            var one = new Mesh();
+            one.CombineMeshes(pair.Value.ToArray(), true, true);
+            join.Add(new CombineInstance { mesh = one, transform = Matrix4x4.identity });
+            mat.Add(M(pair.Key));
+        }
+        var mesh = new Mesh();
+        mesh.CombineMeshes(join.ToArray(), false, true);
+        return new Prop { mesh = mesh, mats = mat.ToArray() };
+    }
+
+    List<Prop> people;
+
+    void Crowd(float z)
+    {
+        if (people == null)
+        {
+            var skin = C(165, 115, 80);
+            people = new List<Prop> {
+                Person(C(230, 230, 235), C(40, 45, 70), skin, false), Person(C(60, 120, 190), C(45, 45, 50), C(140, 95, 65), false),
+                Person(C(190, 50, 60), C(190, 50, 60), skin, true), Person(C(40, 140, 100), C(40, 140, 100), C(150, 105, 75), true),
+                Person(C(235, 165, 40), C(235, 235, 230), skin, false), Person(C(130, 60, 140), C(130, 60, 140), skin, true) };
+        }
+        var rnd = new System.Random((int)z);
+        var group = new GameObject("crowd");
+        group.transform.SetParent(transform, false);
+        crowds.Add(group);
+        crowdAt.Add(z);
+        for (int i = 0; i < 48; i++)
+        {
+            float s = z + Rand(rnd, -95f, 95f);
+            float x = rnd.Next(3) == 0 ? Rand(rnd, -11f, -8.6f) : Rand(rnd, -6.4f, -3.2f); // keep clear of the pillars
+            var prop = people[rnd.Next(people.Count)];
+            var t = new GameObject("person", typeof(MeshFilter), typeof(MeshRenderer)).transform;
+            t.SetParent(group.transform, false);
+            t.SetPositionAndRotation(Off(s, x, G + 1.1f), R(s) * Quaternion.Euler(0, rnd.Next(360), 0));
+            t.localScale = Vector3.one * Rand(rnd, 0.9f, 1.05f);
+            t.GetComponent<MeshFilter>().sharedMesh = prop.mesh;
+            t.GetComponent<MeshRenderer>().sharedMaterials = prop.mats;
+            if (i % 4 == 0) walkers.Add(new Walker { t = t, s = s, x = x, phase = Rand(rnd, 0, 6f), pace = Rand(rnd, 0.1f, 0.18f) });
+        }
     }
 
     // Platform model: "railway platform india style" (CGTrader), own track removed and colours added
@@ -509,10 +603,32 @@ public class Game : MonoBehaviour
         Box(t, new Vector3(-16, 3, 0), new Vector3(6, 6, 50), Cream);
         for (float k = -20; k <= 20; k += 5)
             Box(t, new Vector3(-12.95f, 2.2f, k), new Vector3(0.1f, 2.4f, 1.8f), Dark);
-        var board = Node("board", Off(z + 40, -5, G), R(z + 40));
-        Box(board, new Vector3(0, 3.4f, 0), new Vector3(5, 1.4f, 0.12f), Yellow);
-        Box(board, new Vector3(0, 2, 0), new Vector3(0.15f, 2, 0.15f), Dark);
-        Label(board, name, new Vector3(0, 3.4f, -0.08f), Quaternion.identity, 0.1f);
+        // name boards: along the platform facing the line, and at both ends facing the train
+        string picture = name.StartsWith("NAGER") ? "board_ncj" : "board_cape";
+        foreach (float k in new[] { -70f, 0f, 70f })
+        {
+            var b = Node("nameboard", Off(z + k, -5.6f, G), R(z + k));
+            Board(b, picture, new Vector3(0, 3.5f, 0), -90, 4f);
+            foreach (int d in new[] { -1, 1 })
+                Box(b, new Vector3(0, 1.8f, d * 1.7f), new Vector3(0.12f, 1.5f, 0.12f), Dark);
+        }
+        foreach (float k in new[] { -108f, 108f })
+        {
+            var b = Node("nameboard", Off(z + k, -5f, G), R(z + k));
+            Board(b, picture, new Vector3(0, 3.2f, 0), 0, 4.6f);
+            Box(b, new Vector3(0, 1.1f, 0), new Vector3(0.18f, 2.2f, 0.18f), Dark);
+        }
+        Crowd(z);
+        // platform noise, louder as you come closer
+        var crowd = Node("noise", P(z, 2), Quaternion.identity).gameObject.AddComponent<AudioSource>();
+        crowd.clip = Resources.Load<AudioClip>("crowd");
+        crowd.loop = true;
+        crowd.spatialBlend = 1;
+        crowd.rolloffMode = AudioRolloffMode.Linear;
+        crowd.minDistance = 40;
+        crowd.maxDistance = 320;
+        crowd.volume = 0.8f;
+        crowd.Play();
     }
 
     // Loco: "WAG 9 Indian Locomotive Lowpoly count" by keyframesvisual, CC BY 4.0
@@ -596,33 +712,69 @@ public class Game : MonoBehaviour
         coachLight.SetActive(false);
     }
 
-    AudioClip Tone(string name, float seconds, params float[] freqs)
+    AudioSource Sound(string clip, bool loop, float volume)
     {
-        int rate = 22050, n = (int)(rate * seconds);
-        var d = new float[n];
-        for (int i = 0; i < n; i++)
-            foreach (var f in freqs) d[i] += Mathf.Sin(2 * Mathf.PI * f * i / rate) / freqs.Length;
-        var clip = AudioClip.Create(name, n, 1, rate, false);
-        clip.SetData(d, 0);
-        return clip;
+        var a = gameObject.AddComponent<AudioSource>();
+        if (clip != null) a.clip = Resources.Load<AudioClip>(clip);
+        a.loop = loop;
+        a.volume = volume;
+        if (loop) a.Play();
+        return a;
     }
 
     void BuildSound()
     {
-        engine = gameObject.AddComponent<AudioSource>();
-        engine.clip = Tone("engine", 1f, 50, 101, 149);
-        engine.loop = true; engine.volume = 0.2f; engine.Play();
-        horn = gameObject.AddComponent<AudioSource>();
-        horn.clip = Tone("horn", 1.5f, 311, 370);
+        engine = Sound("engine", true, 0.25f);
+        rolling = Sound("rolling", true, 0f);
+        squeal = Sound("squeal", true, 0f);
+        horn = Sound("horn", false, 0.9f);
+        voice = Sound(null, false, 1f);
+        clack = Resources.Load<AudioClip>("clack");
     }
 
     void Update()
     {
-        float accel = (gas ? 0.8f : 0f) - (brake ? 1.2f : 0f) - (speed > 0 ? 0.05f : 0f);
-        speed = Mathf.Clamp(speed + accel * Time.deltaTime, 0f, 36f);   // ~130 km/h
-        pos = Mathf.Min(pos + speed * Time.deltaTime, Route);
-        if (pos >= Route) speed = 0;
+        // SPEED + always pulls in the chosen direction; top speed 130 km/h
+        float accel = (gas ? 1.8f : 0f) - (brake ? 2.8f : 0f);
+        speed = Mathf.Clamp(speed + accel * Time.deltaTime, 0f, 36.1f);
+        float step = speed * warp * Time.deltaTime;
+        pos = Mathf.Clamp(pos + dir * step, MinPos, Route);
+        if ((dir > 0 && pos >= Route) || (dir < 0 && pos <= MinPos)) speed = 0;
+
         engine.pitch = 0.8f + speed / 30f;
+        rolling.volume = Mathf.Clamp01(speed / 30f) * 0.5f;
+        rolling.pitch = 0.7f + speed / 60f;
+        squeal.volume = brake && speed > 1 && speed < 14 ? 0.12f : 0f;
+        odometer += step;
+        if (odometer > 13 && Time.time - lastClack > 0.35f) // wheels crossing a rail joint
+        {
+            odometer = 0;
+            lastClack = Time.time;
+            voice.PlayOneShot(clack, 0.25f + speed / 70f);
+        }
+        // station announcements
+        if (welcomeAt > 0 && Time.time > welcomeAt)
+        {
+            welcomeAt = 0;
+            voice.PlayOneShot(Resources.Load<AudioClip>("announce_ncj"));
+        }
+        if (!arrived && pos > Route - 220)
+        {
+            arrived = true;
+            voice.PlayOneShot(Resources.Load<AudioClip>("announce_cape"));
+        }
+        if (pos < Route - 600) arrived = false;
+
+        // people on the platforms
+        for (int i = 0; i < crowds.Count; i++) crowds[i].SetActive(Mathf.Abs(pos - crowdAt[i]) < 600);
+        foreach (var w in walkers)
+        {
+            if (!w.t.gameObject.activeInHierarchy) continue;
+            float swing = Time.time * w.pace + w.phase;
+            float s = w.s + Mathf.Sin(swing) * 7;
+            w.t.position = Off(s, w.x, G + 1.1f + Mathf.Abs(Mathf.Sin(Time.time * 5 + w.phase)) * 0.04f);
+            w.t.rotation = R(s) * Quaternion.Euler(0, Mathf.Cos(swing) > 0 ? 0 : 180, 0);
+        }
 
         UpdateTrack();
         for (int i = 0; i < Coaches; i++)
@@ -631,7 +783,7 @@ public class Game : MonoBehaviour
             cars[i].SetPositionAndRotation(P(z, G), R(z));
         }
         var at = P(pos, 0);
-        ground.position = new Vector3(Mathf.Floor(at.x / 40f) * 40f, 0, Mathf.Floor(at.z / 40f) * 40f);
+        ground.position = new Vector3(Mathf.Floor(at.x / 8f) * 8f, 0, Mathf.Floor(at.z / 8f) * 8f);
         sky.position = new Vector3(at.x, 0, at.z - 200);
         foreach (var h in blades) h.Rotate(0, 0, 40 * Time.deltaTime);
 
@@ -644,8 +796,9 @@ public class Game : MonoBehaviour
             {
                 var d = t.position - here;
                 // small things are drawn only close by
-                float far = t.name == "grass" ? 160 : t.name == "bush" || t.name == "rock" ? 300 :
-                            t.name == "tree" || t.name == "palm" ? 600 : 900;
+                float far = t.name == "grass" ? 120 : t.name == "bush" || t.name == "rock" ? 300 :
+                            t.name == "tree" || t.name == "palm" || t.name == "grove" ? 600 : 900;
+                if (t.name == "grove") t.rotation = Quaternion.LookRotation(new Vector3(d.x, 0, d.z));
                 t.gameObject.SetActive(d.x * d.x + d.z * d.z < far * far);
             }
         }
@@ -659,20 +812,26 @@ public class Game : MonoBehaviour
         outsideShell.gameObject.SetActive(view != 2);
         Camera.main.nearClipPlane = view == 2 ? 0.1f : 0.3f;
         Camera.main.fieldOfView = view == 1 ? 40 : 55; // narrower lens in the cab, so the track looks wide
+        var look = Quaternion.Euler(lookY, lookX, 0); // dragging turns your head
         if (view == 1)
         {
-            cam.position = P(pos + 7.6f, G + 3.1f);
-            cam.rotation = R(pos + 7.6f) * Quaternion.Euler(3, 0, 0); // look slightly down at the rails
+            // when reversing, ride the rear end and look back
+            float s = dir > 0 ? pos + 7.6f : pos - 26.4f - (Coaches - 2) * 23.9f - 12.5f;
+            cam.position = P(s, G + 3.1f);
+            cam.rotation = R(s) * Quaternion.Euler(0, dir > 0 ? 0 : 180, 0) * look * Quaternion.Euler(3, 0, 0);
         }
         else if (view == 2)
         {
             cam.position = cars[1].TransformPoint(new Vector3(0.5f, 3.1f, -7.5f));
-            cam.rotation = cars[1].rotation;
+            cam.rotation = cars[1].rotation * look;
         }
         else
         {
-            cam.position = Off(pos - 30, 13, G + 9);
-            cam.LookAt(P(pos - 8, G + 2));
+            var target = P(pos - 8, G + 2);
+            var p = target + R(pos - 8) * Quaternion.Euler(-orbitTilt, orbitYaw, 0) * Vector3.forward * orbitDist;
+            p.y = Mathf.Max(p.y, G + 1.5f);
+            cam.position = p;
+            cam.LookAt(target);
         }
     }
 
@@ -695,10 +854,41 @@ public class Game : MonoBehaviour
         GUI.Label(new Rect(180, 30, 800, 50), "Speed: " + Mathf.RoundToInt(speed * 3.6f) + " km/h");
         GUI.Label(new Rect(180, 80, 800, 50), pos >= Route ? "Kanyakumari aa gaya!" :
             "Kanyakumari: " + ((Route - pos) / 1000f).ToString("0.0") + " km");
-        if (GUI.Button(new Rect(w - 260, 30, 230, 90), "CAMERA")) view = (view + 1) % 3;
+        GUI.Label(new Rect(180, 130, 800, 50), "Screen ghumao: camera");
+        if (GUI.Button(new Rect(w - 260, 30, 230, 90), "CAMERA"))
+        {
+            view = (view + 1) % 3;
+            lookX = lookY = 0;
+            orbitYaw = 149; orbitTilt = 15; orbitDist = 26.5f;
+        }
         if (GUI.Button(new Rect(w - 260, 140, 230, 90), "HORN")) horn.Play();
+        // direction can be changed only when the train has stopped
+        GUI.enabled = speed < 0.5f;
+        if (GUI.Button(new Rect(w - 260, 250, 230, 90), dir > 0 ? "AAGE >>" : "<< PEECHE")) dir = -dir;
+        GUI.enabled = true;
+        if (GUI.Button(new Rect(w - 260, 360, 230, 90), "TIME " + warp + "x")) warp = warp >= 4 ? 1 : warp * 2;
+        if (view == 0)
+        {
+            if (GUI.Button(new Rect(30, 190, 110, 90), "+")) orbitDist = Mathf.Max(10, orbitDist * 0.8f);
+            if (GUI.Button(new Rect(30, 290, 110, 90), "-")) orbitDist = Mathf.Min(90, orbitDist * 1.25f);
+        }
         bool b = GUI.RepeatButton(new Rect(40, 560, 260, 130), "BRAKE");
         bool g = GUI.RepeatButton(new Rect(w - 300, 560, 260, 130), "SPEED +");
         if (Event.current.type == EventType.Repaint) { brake = b; gas = g; }
+        // a drag that did not start on a button moves the camera
+        if (Event.current.type == EventType.MouseDrag && GUIUtility.hotControl == 0)
+        {
+            var d = Event.current.delta;
+            if (view == 0)
+            {
+                orbitYaw += d.x * 0.3f;
+                orbitTilt = Mathf.Clamp(orbitTilt + d.y * 0.2f, 2, 70);
+            }
+            else
+            {
+                lookX = Mathf.Clamp(lookX + d.x * 0.15f, view == 1 ? -90 : -180, view == 1 ? 90 : 180);
+                lookY = Mathf.Clamp(lookY + d.y * 0.1f, -25, 30);
+            }
+        }
     }
 }

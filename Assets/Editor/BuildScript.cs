@@ -17,6 +17,15 @@ public static class BuildScript
         EditorSceneManager.SaveScene(scene, "Assets/Scenes/Main.unity");
         // material asset so the shader is included in the APK
         AssetDatabase.CreateAsset(new Material(Shader.Find("Standard")) { enableInstancing = true }, "Assets/Resources/Base.mat");
+        // see-through cut-out material (photo trees and grass) and the sky picture material
+        var cut = new Material(Shader.Find("Standard")) { enableInstancing = true };
+        cut.SetFloat("_Mode", 1);
+        cut.SetFloat("_Cutoff", 0.4f);
+        cut.SetFloat("_Glossiness", 0f);
+        cut.EnableKeyword("_ALPHATEST_ON");
+        cut.renderQueue = 2450;
+        AssetDatabase.CreateAsset(cut, "Assets/Resources/Cutout.mat");
+        AssetDatabase.CreateAsset(new Material(Shader.Find("Skybox/Panoramic")), "Assets/Resources/Sky.mat");
         AssetDatabase.SaveAssets();
 
         PlayerSettings.productName = "WX Railways Game";

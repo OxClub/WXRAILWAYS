@@ -7,3 +7,6 @@ Map data (c) OpenStreetMap contributors, ODbL.
 - "Exquisite 3D Indian LHB Train Model" by lakshyasharma11052002, CC BY 4.0 - resized for the game
 - "Ultimate Nature Pack" by Quaternius, CC0
 - "railway platform india style" (CGTrader, Royalty Free License) - tracks removed, colours added
+
+- Mountain shapes from a terrain model; sky, trees, grass and stones from pictures supplied by the project owner
+- Station boards, passengers and sounds made for the game (announcement voice: CMU flite)
