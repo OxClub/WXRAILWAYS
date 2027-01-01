@@ -30,6 +30,10 @@ public static class BuildScript
 
         PlayerSettings.productName = "WX Railways Game";
         PlayerSettings.SetApplicationIdentifier(NamedBuildTarget.Android, "com.wxrailways.game");
+        // app icon
+        AssetDatabase.ImportAsset("Assets/Icon/appicon.png");
+        var icon = AssetDatabase.LoadAssetAtPath<Texture2D>("Assets/Icon/appicon.png");
+        PlayerSettings.SetIcons(NamedBuildTarget.Unknown, new[] { icon }, IconKind.Any);
         PlayerSettings.defaultInterfaceOrientation = UIOrientation.LandscapeLeft;
 
         string path = "build/Android/WXRailways.apk";
