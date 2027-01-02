@@ -28,7 +28,7 @@ public static class BuildScript
         AssetDatabase.CreateAsset(new Material(Shader.Find("Skybox/Panoramic")), "Assets/Resources/Sky.mat");
         AssetDatabase.SaveAssets();
 
-        PlayerSettings.productName = "WX Railways Game";
+        PlayerSettings.productName = "Railways";
         PlayerSettings.SetApplicationIdentifier(NamedBuildTarget.Android, "com.wxrailways.game");
         // app icon
         AssetDatabase.ImportAsset("Assets/Icon/appicon.png");
