@@ -1,7 +1,8 @@
 using System.Collections.Generic;
 using UnityEngine;
 
-// Valliyur -> Kanyakumari, 50 km. The last 17.5 km follow the OpenStreetMap line; the lead-in and scenery are illustrative.
+// Ongole -> Kanyakumari, about 1000 km. The last 17.5 km follow the OpenStreetMap line; the rest of the line,
+// the station distances and the scenery are illustrative.
 public class Game : MonoBehaviour
 {
     const float G = 0.5f, Gap = 10f;
@@ -10,11 +11,10 @@ public class Game : MonoBehaviour
     static Vector2[] line;
     static float Route;
     // real bridge positions (metres from start, length) taken from the map data
-    static readonly float[,] Bridges = { {40340,43}, {41150,77}, {45455,13}, {46260,11}, {46495,13}, {47565,12}, {47920,12}, {48220,15} };
+    static readonly float[,] Bridges = { {990340,43}, {991150,77}, {995455,13}, {996260,11}, {996495,13}, {997565,12}, {997920,12}, {998220,15} };
     const int Coaches = 8;
     const float TrackGap = 5.5f;   // second line runs this far to the right
     const float MinPos = 20f;      // how far back the train can reverse
-    const float StationA = 150f, StationB = 19620f, StationC = 32620f;
     const float ChunkLen = 400f;
     int dir = 1, warp = 1;         // 1 forward / -1 backward, and time speed-up
     // camera controlled by dragging the screen
@@ -22,12 +22,14 @@ public class Game : MonoBehaviour
     float odometer, lastClack;
     bool arrived;
     AudioSource rolling, squeal, voice;
-    AudioClip clack;
+    AudioClip clack, farHorn;
+    AudioSource passing;
     class Walker { public Transform t; public float s, x, phase, pace; }
     readonly List<Walker> walkers = new List<Walker>();
     readonly List<GameObject> crowds = new List<GameObject>();
     readonly List<float> crowdAt = new List<float>();
-    float pos = 200f, speed;
+    double pos = 200; // metres from the start; double keeps a 1000 km line smooth
+    float speed;
     bool welcomed;
     bool gas, brake;
     int view; // 0 = outside, 1 = driver, 2 = inside coach
@@ -44,6 +46,15 @@ public class Game : MonoBehaviour
     readonly Mesh[,] tileMesh = new Mesh[Tiles, 3];
     readonly int[] tileAt = new int[Tiles];
     Transform[] cars = new Transform[Coaches];
+    List<ModelPart> locoModel, lhbModel;
+    Transform locoBody, cab, throttle, brakeLever, gearLever;
+    readonly Transform[] needles = new Transform[3];
+    Transform[] other; // the oncoming train on the second line
+    double otherAt;
+    int otherWay;
+    float otherWait = 40f;
+    bool otherHeard;
+    int hornFor = -1;
     Transform ground;
     readonly List<Transform> scenery = new List<Transform>();
     readonly Dictionary<int, Transform> chunks = new Dictionary<int, Transform>();
@@ -79,15 +90,15 @@ public class Game : MonoBehaviour
     }
 
     // point at distance s (metres) along the real track; extends straight past both ends
-    static Vector3 P(float s, float y)
+    static Vector3 P(double s, float y)
     {
         int i = Mathf.Clamp((int)(s / Gap), 0, line.Length - 2);
-        var v = Vector2.LerpUnclamped(line[i], line[i + 1], s / Gap - i);
+        var v = Vector2.LerpUnclamped(line[i], line[i + 1], (float)(s / Gap - i));
         return new Vector3(v.x, y, v.y);
     }
-    static Quaternion R(float s) { return Quaternion.LookRotation(P(s + 5, 0) - P(s - 5, 0)); }
+    static Quaternion R(double s) { return Quaternion.LookRotation(P(s + 5, 0) - P(s - 5, 0)); }
     // point "off" metres to the right (negative = left) of the track
-    static Vector3 Off(float s, float off, float y) { return P(s, y) + R(s) * Vector3.right * off; }
+    static Vector3 Off(double s, float off, float y) { return P(s, y) + R(s) * Vector3.right * off; }
 
     static bool NearBridge(float s, float margin)
     {
@@ -107,8 +118,28 @@ public class Game : MonoBehaviour
         return true;
     }
 
-    static float[] Stops() { return new[] { StationA, StationB, StationC, Route - 110f }; }
-    static readonly string[] StopNames = { "VALLIYUR", "ARALVAYMOZHI", "NAGERCOIL JN", "KANYAKUMARI" };
+    // metres before the end of the line (illustrative, except near Kanyakumari)
+    static readonly float[] FromEnd = { 999850, 920000, 745000, 690000, 585000, 530000, 405000,
+                                        310000, 245000, 200000, 90000, 49850, 30380, 17380, 110 };
+    static readonly string[] StopNames = { "ONGOLE", "NELLORE", "CHENNAI EGMORE", "CHENGALPATTU", "VILLUPURAM",
+        "VRIDDHACHALAM", "TIRUCHCHIRAPPALLI", "DINDIGUL", "MADURAI", "VIRUDHUNAGAR", "TIRUNELVELI",
+        "VALLIYUR", "ARALVAYMOZHI", "NAGERCOIL JN", "KANYAKUMARI" };
+    static readonly string[] StopBoards = { "ongole", "nellore", "egmore", "chengalpattu", "villupuram",
+        "vriddhachalam", "trichy", "dindigul", "madurai", "virudhunagar", "tirunelveli",
+        "valliyur", "aral", "ncj", "cape" };
+    static float[] stopList;
+    static float StationC; // Nagercoil Jn
+
+    static float[] Stops()
+    {
+        if (stopList == null)
+        {
+            stopList = new float[FromEnd.Length];
+            for (int i = 0; i < FromEnd.Length; i++) stopList[i] = Route - FromEnd[i];
+            StationC = stopList[FromEnd.Length - 2];
+        }
+        return stopList;
+    }
 
     static bool NearStation(float s)
     {
@@ -180,8 +211,8 @@ public class Game : MonoBehaviour
         soilMat = Textured(Soil, C(120, 55, 30), 10);
         BuildTrack();
         BuildBridge();
-        var stops = Stops();
-        for (int i = 0; i < stops.Length; i++) Station(stops[i], StopNames[i]);
+        stationRoots = new GameObject[Stops().Length];
+        UpdateStations();
         BuildTrain();
         BuildSound();
         foreach (Transform t in transform)
@@ -194,7 +225,7 @@ public class Game : MonoBehaviour
     // scenery exists only around the train: build chunks ahead and behind, remove far ones
     void UpdateChunks(bool all)
     {
-        int here = Mathf.FloorToInt(pos / ChunkLen);
+        int here = (int)System.Math.Floor(pos / ChunkLen);
         var gone = new List<int>();
         foreach (var c in chunks)
             if (Mathf.Abs(c.Key - here) > 3) gone.Add(c.Key);
@@ -254,7 +285,7 @@ public class Game : MonoBehaviour
     // reuse a few track tiles around the train and bend each one along the map line
     void UpdateTrack()
     {
-        int first = Mathf.FloorToInt(pos / Tile) - 7;
+        int first = (int)System.Math.Floor(pos / Tile) - 7;
         for (int n = first; n < first + Tiles; n++)
         {
             int slot = ((n % Tiles) + Tiles) % Tiles;
@@ -272,7 +303,7 @@ public class Game : MonoBehaviour
                 {
                     for (int i = 0; i < count; i++)
                     {
-                        v[line2 * count + i] = Off(n * Tile + src.v[i].z, src.v[i].x * wide + line2 * TrackGap, G + src.v[i].y);
+                        v[line2 * count + i] = Off(n * (double)Tile + src.v[i].z, src.v[i].x * wide + line2 * TrackGap, G + src.v[i].y);
                         uv[line2 * count + i] = k == 1 // ballast: stones mapped from above, one picture = 2 m
                             ? new Vector2(src.v[i].x * wide / 2f, (Mathf.Repeat(n * Tile, 2f) + src.v[i].z) / 2f)
                             : src.uv[i];
@@ -298,6 +329,15 @@ public class Game : MonoBehaviour
     {
         var rnd = new System.Random(7000 + k);
         float a = k * ChunkLen, b = a + ChunkLen;
+        // a temple beside the line every few kilometres
+        float tmz = a + 200;
+        bool temple = ((k % 25) + 25) % 25 == 2 && !NearStation(tmz) && !NearBridge(tmz, 80);
+        int templeSide = rnd.Next(2) == 0 ? -1 : 1;
+        if (temple)
+        {
+            var tp = Off(tmz, Beside(templeSide, 68), G);
+            if (Clear(tp, 45, tmz)) Spawn("temple", "temple", tp, R(tmz).eulerAngles.y + 90, 1.2f);
+        }
         // trees
         for (float z = a; z < b; z += 14)
         {
@@ -305,6 +345,7 @@ public class Game : MonoBehaviour
             foreach (int side in new[] { -1, 1 })
             {
                 float d = (NearStation(z) ? 25 : 9) + (float)rnd.NextDouble() * 35;
+                if (temple && side == templeSide && Mathf.Abs(z - tmz) < 30) d = 9 + d % 20;
                 var p = Off(z + (float)rnd.NextDouble() * 10, Beside(side, d), G);
                 if (!Clear(p, 7, z)) continue;
                 // more palms towards the coast
@@ -331,7 +372,7 @@ public class Game : MonoBehaviour
         }
         // small wooded mounds in the fields
         float mz = a + 200;
-        if (!NearBridge(mz, 60) && !NearStation(mz))
+        if (!temple && !NearBridge(mz, 60) && !NearStation(mz))
         {
             var gp = Off(mz, Beside(rnd.Next(2) == 0 ? -1 : 1, Rand(rnd, 55f, 100f)), G - 0.8f);
             float size = Rand(rnd, 0.8f, 1.2f);
@@ -371,7 +412,7 @@ public class Game : MonoBehaviour
         }
         // red soil fields
         float fz = a + 300;
-        if (!NearBridge(fz, 120) && k % 2 != 0)
+        if (!temple && !NearBridge(fz, 120) && k % 2 != 0)
         {
             var fp = Off(fz, (rnd.Next(2) == 0 ? -1 : 1) * 110, G);
             if (Clear(fp, 80, fz)) Paint(Box(holder, fp, new Vector3(90, 0.06f, 120), Soil), soilMat);
@@ -559,7 +600,7 @@ public class Game : MonoBehaviour
         }
         var rnd = new System.Random((int)z);
         var group = new GameObject("crowd");
-        group.transform.SetParent(transform, false);
+        group.transform.SetParent(holder != null ? holder : transform, false);
         crowds.Add(group);
         crowdAt.Add(z);
         for (int i = 0; i < 56; i++)
@@ -585,12 +626,32 @@ public class Game : MonoBehaviour
     // same place on the other side: the two lines are centred on TrackGap / 2
     static float Mirror(int hand, float x) { return hand < 0 ? x : TrackGap - x; }
 
-    void Station(float z, string name)
+    GameObject[] stationRoots;
+
+    // stations are made when the train first gets close, and hidden when far away
+    void UpdateStations()
+    {
+        var stops = Stops();
+        for (int i = 0; i < stops.Length; i++)
+        {
+            bool near = System.Math.Abs(pos - stops[i]) < 1500;
+            if (near && stationRoots[i] == null)
+            {
+                stationRoots[i] = new GameObject("stationArea");
+                stationRoots[i].transform.SetParent(transform, false);
+                holder = stationRoots[i].transform;
+                Station(stops[i], StopBoards[i]);
+                holder = null;
+            }
+            if (stationRoots[i] != null) stationRoots[i].SetActive(near);
+        }
+    }
+
+    void Station(float z, string board)
     {
         if (platform == null) platform = LoadModel("station");
         const float Module = 34.44f, Side = -7.44f; // platform edge ends up 2.35 m left of the track
-        string picture = name.StartsWith("NAGER") ? "board_ncj" : name.StartsWith("KANYA") ? "board_cape" :
-                         name.StartsWith("VALLI") ? "board_valliyur" : "board_aral";
+        string picture = "board_" + board;
         foreach (int hand in new[] { -1, 1 }) // -1 = left of the train, 1 = right
         {
             var flip = Quaternion.Euler(0, hand < 0 ? 0 : 180, 0);
@@ -688,6 +749,8 @@ public class Game : MonoBehaviour
         var loco = LoadModel("loco");
         // "Exquisite 3D Indian LHB Train Model" by lakshyasharma11052002, CC BY 4.0
         var lhb = LoadModel("lhb");
+        locoModel = loco;
+        lhbModel = lhb;
         for (int i = 0; i < Coaches; i++)
         {
             var t = Node("car", Vector3.zero, Quaternion.identity);
@@ -695,6 +758,11 @@ public class Game : MonoBehaviour
             else Place(t, lhb, 1.53f, 1); // wheels sit on the rail
             cars[i] = t;
         }
+        locoBody = new GameObject("body").transform;
+        locoBody.SetParent(cars[0], false);
+        for (int i = cars[0].childCount - 1; i >= 0; i--)
+            if (cars[0].GetChild(i) != locoBody) cars[0].GetChild(i).SetParent(locoBody, false);
+        BuildCab();
         // the LHB model has no interior, so the inside view swaps in the older coach
         outsideShell = new GameObject("outside").transform;
         outsideShell.SetParent(cars[1], false);
@@ -733,6 +801,185 @@ public class Game : MonoBehaviour
         coachLight.SetActive(false);
     }
 
+    // a pivot with no picture of its own, for levers and needles
+    Transform Pivot(Transform parent, Vector3 p)
+    {
+        var t = new GameObject("pivot").transform;
+        t.SetParent(parent, false);
+        t.localPosition = p;
+        return t;
+    }
+
+    // a lever: rod with a coloured knob, turning about its foot
+    Transform Lever(Transform panel, float x, float z, Color knob)
+    {
+        Box(panel, new Vector3(x, 0.04f, z), new Vector3(0.14f, 0.02f, 0.2f), Dark);
+        var t = Pivot(panel, new Vector3(x, 0.04f, z));
+        Box(t, new Vector3(0, 0.1f, 0), new Vector3(0.028f, 0.2f, 0.028f), Grey);
+        Box(t, new Vector3(0, 0.21f, 0), new Vector3(0.085f, 0.085f, 0.085f), knob, PrimitiveType.Sphere);
+        return t;
+    }
+
+    // the driver's room, made from simple shapes; (0,0,0) is a standing driver's eye between the two seats
+    void BuildCab()
+    {
+        cab = new GameObject("cab").transform;
+        cab.SetParent(transform, false);
+        var wall = C(226, 204, 150);
+        var trim = C(190, 145, 45);
+        var desk = C(52, 60, 84);
+        var blue = C(30, 62, 138);
+        var floor = C(86, 40, 40);
+
+        Box(cab, new Vector3(0, -1.72f, 0), new Vector3(3.2f, 0.06f, 3.8f), floor);
+        Box(cab, new Vector3(0, 1.24f, -0.1f), new Vector3(3.2f, 0.08f, 3.8f), C(246, 232, 190));
+        // front: lower panel and the window frame (nothing across the middle, so the track stays visible)
+        Box(cab, new Vector3(0, -1.2f, 1.78f), new Vector3(3.2f, 1.1f, 0.08f), desk);
+        Box(cab, new Vector3(0, -0.63f, 1.76f), new Vector3(3.2f, 0.07f, 0.12f), trim);
+        Box(cab, new Vector3(0, 1.0f, 1.76f), new Vector3(3.2f, 0.42f, 0.1f), wall);
+        Box(cab, new Vector3(0, 0.79f, 1.74f), new Vector3(3.2f, 0.05f, 0.12f), trim);
+        foreach (float x in new[] { -1.46f, 1.46f })
+            Box(cab, new Vector3(x, 0.08f, 1.76f), new Vector3(0.14f, 1.45f, 0.12f), trim);
+        foreach (float x in new[] { -0.75f, 0.75f }) // wipers
+        {
+            var w = Box(cab, new Vector3(x, 0.58f, 1.72f), new Vector3(0.025f, 0.45f, 0.02f), Dark);
+            w.localRotation = Quaternion.Euler(0, 0, x * 60);
+        }
+        // side walls with open windows
+        foreach (float x in new[] { -1.6f, 1.6f })
+        {
+            Box(cab, new Vector3(x, -1.08f, -0.1f), new Vector3(0.08f, 1.25f, 3.8f), wall);
+            Box(cab, new Vector3(x, 1.0f, -0.1f), new Vector3(0.08f, 0.42f, 3.8f), wall);
+            Box(cab, new Vector3(x, -0.43f, -0.1f), new Vector3(0.14f, 0.06f, 3.8f), trim);
+            Box(cab, new Vector3(x, 0.77f, -0.1f), new Vector3(0.12f, 0.05f, 3.8f), trim);
+            foreach (float z in new[] { -1.9f, -0.5f, 0.8f, 1.74f })
+                Box(cab, new Vector3(x, 0.17f, z), new Vector3(0.09f, 1.2f, 0.1f), trim);
+        }
+        // back wall with a door
+        Box(cab, new Vector3(0, -0.24f, -1.95f), new Vector3(3.2f, 2.95f, 0.08f), wall);
+        Box(cab, new Vector3(0, -0.62f, -1.9f), new Vector3(0.9f, 2.15f, 0.04f), blue);
+        Box(cab, new Vector3(0, 0.05f, -1.87f), new Vector3(0.5f, 0.55f, 0.03f), C(150, 200, 235));
+        Box(cab, new Vector3(0.32f, -0.65f, -1.86f), new Vector3(0.06f, 0.18f, 0.05f), Yellow);
+        // driver and assistant seats
+        foreach (float x in new[] { -0.82f, 0.82f })
+        {
+            Box(cab, new Vector3(x, -1.52f, 0.3f), new Vector3(0.14f, 0.34f, 0.14f), Steel, PrimitiveType.Cylinder);
+            Box(cab, new Vector3(x, -1.14f, 0.3f), new Vector3(0.58f, 0.14f, 0.55f), blue);
+            Box(cab, new Vector3(x, -0.68f, 0.03f), new Vector3(0.55f, 0.82f, 0.13f), blue);
+            Box(cab, new Vector3(x, -0.18f, 0.03f), new Vector3(0.34f, 0.2f, 0.12f), blue);
+            Box(cab, new Vector3(x, -0.4f, 0.1f), new Vector3(0.5f, 0.06f, 0.02f), Yellow);
+            foreach (float side in new[] { -0.31f, 0.31f })
+                Box(cab, new Vector3(x + side, -0.94f, 0.25f), new Vector3(0.07f, 0.07f, 0.42f), Dark);
+        }
+        // sloping control desk
+        var panel = Pivot(cab, new Vector3(0, -0.74f, 1.42f));
+        panel.localRotation = Quaternion.Euler(-24, 0, 0);
+        Box(panel, Vector3.zero, new Vector3(2.5f, 0.06f, 0.62f), desk);
+        Box(panel, new Vector3(0, 0, -0.32f), new Vector3(2.54f, 0.08f, 0.04f), trim);
+        // three dials with moving needles: speed, brake, power
+        for (int i = 0; i < 3; i++)
+        {
+            float x = -0.3f + i * 0.3f;
+            Box(panel, new Vector3(x, 0.035f, 0.12f), new Vector3(0.27f, 0.008f, 0.27f), Gold, PrimitiveType.Cylinder);
+            Box(panel, new Vector3(x, 0.045f, 0.12f), new Vector3(0.235f, 0.008f, 0.235f), C(245, 245, 235), PrimitiveType.Cylinder);
+            for (int m = 0; m <= 8; m++)
+            {
+                var turn = Quaternion.Euler(0, -120 + m * 30, 0);
+                Box(panel, new Vector3(x, 0.055f, 0.12f) + turn * new Vector3(0, 0, 0.095f), new Vector3(0.008f, 0.004f, 0.022f), Dark).localRotation = turn;
+            }
+            needles[i] = Pivot(panel, new Vector3(x, 0.062f, 0.12f));
+            Box(needles[i], new Vector3(0, 0, 0.045f), new Vector3(0.012f, 0.006f, 0.1f), Red);
+            Box(panel, new Vector3(x, 0.066f, 0.12f), new Vector3(0.03f, 0.006f, 0.03f), Dark, PrimitiveType.Cylinder);
+        }
+        // rows of coloured push buttons and switches
+        var colours = new[] { C(220, 30, 40), C(40, 190, 70), C(250, 200, 20), C(40, 120, 230), C(245, 120, 20), C(170, 70, 220) };
+        for (int i = 0; i < 12; i++)
+        {
+            float x = -0.46f + i * 0.084f;
+            Box(panel, new Vector3(x, 0.045f, -0.12f), new Vector3(0.06f, 0.018f, 0.06f), colours[i % 6], PrimitiveType.Cylinder);
+            Box(panel, new Vector3(x, 0.055f, -0.23f), new Vector3(0.022f, 0.05f, 0.022f), Grey);
+        }
+        // two display screens
+        foreach (float x in new[] { -0.95f, 0.95f })
+        {
+            Box(panel, new Vector3(x, 0.035f, 0.12f), new Vector3(0.42f, 0.015f, 0.27f), Dark);
+            for (int i = 0; i < 5; i++)
+                Box(panel, new Vector3(x - 0.14f + i * 0.07f, 0.047f, 0.05f + (i % 3) * 0.025f), new Vector3(0.04f, 0.004f, 0.07f + (i % 3) * 0.05f), colours[(i + 1) % 6]);
+        }
+        brakeLever = Lever(panel, -0.68f, -0.05f, C(220, 30, 40));
+        throttle = Lever(panel, 0.68f, -0.05f, C(40, 190, 70));
+        gearLever = Lever(panel, 0.52f, -0.08f, Gold); // forward / reverse gear
+
+        foreach (var part in cab.GetComponentsInChildren<Renderer>())
+            part.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+        cab.gameObject.SetActive(false);
+    }
+
+    void UpdateCab()
+    {
+        float kmh = speed * 3.6f, k = Time.deltaTime * 8;
+        needles[0].localRotation = Quaternion.Euler(0, -120 + kmh / 300f * 240, 0);
+        needles[1].localRotation = Quaternion.Euler(0, brake ? 60 : -100, 0);
+        needles[2].localRotation = Quaternion.Euler(0, gas ? 80 + Mathf.Sin(Time.time * 9) * 4 : -110, 0);
+        throttle.localRotation = Quaternion.Slerp(throttle.localRotation, Quaternion.Euler(gas ? 40 : -30, 0, 0), k);
+        brakeLever.localRotation = Quaternion.Slerp(brakeLever.localRotation, Quaternion.Euler(brake ? -40 : 30, 0, 0), k);
+        gearLever.localRotation = Quaternion.Slerp(gearLever.localRotation, Quaternion.Euler(dir * 28, 0, 0), k);
+    }
+
+    // now and then another train comes the other way on the second line
+    void UpdateOther(float step)
+    {
+        if (other == null)
+        {
+            if (speed < 2) return;
+            otherWait -= Time.deltaTime;
+            double at = pos + dir * 750.0;
+            if (otherWait > 0 || at < 300 || at > Route - 300) return;
+            other = new Transform[6];
+            for (int i = 0; i < other.Length; i++)
+            {
+                other[i] = Node("othercar", Vector3.zero, Quaternion.identity);
+                if (i == 0) Place(other[i], locoModel, 0.3f, LocoWide);
+                else Place(other[i], lhbModel, 1.53f, 1);
+            }
+            otherAt = at;
+            otherWay = -dir;
+            otherHeard = false;
+            voice.PlayOneShot(farHorn, 0.7f);
+        }
+        otherAt += otherWay * 28.0 * warp * Time.deltaTime;
+        for (int i = 0; i < other.Length; i++)
+        {
+            double z = otherAt - otherWay * (i == 0 ? 0 : 22.9 + (i - 1) * 23.9);
+            other[i].SetPositionAndRotation(Off(z, TrackGap, G), R(z) * Quaternion.Euler(0, otherWay > 0 ? 0 : 180, 0));
+        }
+        double gap = (otherAt - pos) * -otherWay; // positive while it is still coming
+        if (!otherHeard && gap < 150)
+        {
+            otherHeard = true;
+            passing.Play();
+        }
+        if (gap < -500 || gap > 1200) RemoveOther();
+    }
+
+    void RemoveOther()
+    {
+        if (other == null) return;
+        foreach (var t in other) Destroy(t.gameObject);
+        other = null;
+        otherWait = Random.Range(60f, 140f);
+    }
+
+    // jump to just before the next station, for long runs
+    void Skip(int next)
+    {
+        pos = System.Math.Max(MinPos, System.Math.Min(Stops()[next] - dir * 700.0, Route));
+        RemoveOther();
+        UpdateStations();
+        UpdateChunks(true);
+        shownAt = -1;
+    }
+
     AudioSource Sound(string clip, bool loop, float volume)
     {
         var a = gameObject.AddComponent<AudioSource>();
@@ -746,7 +993,9 @@ public class Game : MonoBehaviour
     void BuildSound()
     {
         engine = Sound("engine", true, 0.25f);
-        rolling = Sound("rolling", true, 0f);
+        rolling = Sound("run", true, 0f);
+        passing = Sound("passby", false, 0.9f);
+        farHorn = Resources.Load<AudioClip>("farhorn");
         squeal = Sound("squeal", true, 0f);
         horn = Sound("horn", false, 0.9f);
         voice = Sound(null, false, 1f);
@@ -755,23 +1004,23 @@ public class Game : MonoBehaviour
 
     void Update()
     {
-        // SPEED + always pulls in the chosen direction; top speed 130 km/h
-        float accel = (gas ? 1.8f : 0f) - (brake ? 2.8f : 0f);
-        speed = Mathf.Clamp(speed + accel * Time.deltaTime, 0f, 36.1f);
+        // SPEED + always pulls in the chosen direction; top speed 300 km/h
+        float accel = (gas ? 3.2f : 0f) - (brake ? 5f : 0f);
+        speed = Mathf.Clamp(speed + accel * Time.deltaTime, 0f, 83.4f);
         float step = speed * warp * Time.deltaTime;
-        pos = Mathf.Clamp(pos + dir * step, MinPos, Route);
+        pos = System.Math.Max(MinPos, System.Math.Min(pos + dir * (double)step, Route));
         if ((dir > 0 && pos >= Route) || (dir < 0 && pos <= MinPos)) speed = 0;
 
-        engine.pitch = 0.8f + speed / 30f;
-        rolling.volume = Mathf.Clamp01(speed / 30f) * 0.5f;
-        rolling.pitch = 0.7f + speed / 60f;
+        engine.pitch = 0.8f + speed / 70f;
+        rolling.volume = Mathf.Clamp01(speed / 30f) * 0.8f;
+        rolling.pitch = 0.85f + speed / 250f;
         squeal.volume = brake && speed > 1 && speed < 14 ? 0.12f : 0f;
         odometer += step;
         if (odometer > 13 && Time.time - lastClack > 0.35f) // wheels crossing a rail joint
         {
             odometer = 0;
             lastClack = Time.time;
-            voice.PlayOneShot(clack, 0.25f + speed / 70f);
+            voice.PlayOneShot(clack, 0.12f);
         }
         // station announcements
         if (!welcomed && pos > StationC - 220 && pos < StationC)
@@ -787,8 +1036,21 @@ public class Game : MonoBehaviour
         }
         if (pos < Route - 600) arrived = false;
 
+        // a distant horn while coming up to a station
+        var halts = Stops();
+        for (int i = 0; i < halts.Length; i++)
+        {
+            double ahead = (halts[i] - pos) * dir;
+            if (ahead > 500 && ahead < 900 && hornFor != i)
+            {
+                hornFor = i;
+                voice.PlayOneShot(farHorn, 0.6f);
+            }
+        }
+        UpdateStations();
+
         // people on the platforms
-        for (int i = 0; i < crowds.Count; i++) crowds[i].SetActive(Mathf.Abs(pos - crowdAt[i]) < 350);
+        for (int i = 0; i < crowds.Count; i++) crowds[i].SetActive(System.Math.Abs(pos - crowdAt[i]) < 350);
         foreach (var w in walkers)
         {
             if (!w.t.gameObject.activeInHierarchy) continue;
@@ -802,9 +1064,11 @@ public class Game : MonoBehaviour
         UpdateChunks(false);
         for (int i = 0; i < Coaches; i++)
         {
-            float z = i == 0 ? pos - 3.5f : pos - 26.4f - (i - 1) * 23.9f;
+            double z = i == 0 ? pos - 3.5 : pos - 26.4 - (i - 1) * 23.9;
             cars[i].SetPositionAndRotation(P(z, G), R(z));
         }
+        UpdateOther(step);
+        UpdateCab();
         var at = P(pos, 0);
         ground.position = new Vector3(Mathf.Floor(at.x / 8f) * 8f, 0, Mathf.Floor(at.z / 8f) * 8f);
         sky.position = new Vector3(at.x, 0, at.z - 200);
@@ -826,7 +1090,7 @@ public class Game : MonoBehaviour
     {
         var d = t.position - here;
         // small things are drawn only close by
-        float far = t.name == "grass" ? 120 : t.name == "bush" || t.name == "rock" ? 300 : t.name == "house" ? 500 :
+        float far = t.name == "grass" ? 120 : t.name == "bush" || t.name == "rock" ? 300 : t.name == "house" ? 500 : t.name == "temple" ? 800 :
                     t.name == "tree" || t.name == "palm" || t.name == "grove" ? 600 : 900;
         if (t.name == "grove") t.rotation = Quaternion.LookRotation(new Vector3(d.x, 0, d.z));
         t.gameObject.SetActive(d.x * d.x + d.z * d.z < far * far);
@@ -838,15 +1102,19 @@ public class Game : MonoBehaviour
         coachLight.SetActive(view == 2);
         inside.gameObject.SetActive(view == 2);
         outsideShell.gameObject.SetActive(view != 2);
-        Camera.main.nearClipPlane = view == 2 ? 0.1f : 0.3f;
-        Camera.main.fieldOfView = view == 1 ? 40 : 55; // narrower lens in the cab, so the track looks wide
+        Camera.main.nearClipPlane = view == 0 ? 0.3f : 0.08f;
+        Camera.main.fieldOfView = view == 1 ? 58 : 55;
+        cab.gameObject.SetActive(view == 1);
+        locoBody.gameObject.SetActive(view != 1); // the cab takes its place
         var look = Quaternion.Euler(lookY, lookX, 0); // dragging turns your head
         if (view == 1)
         {
             // when reversing, ride the rear end and look back
-            float s = dir > 0 ? pos + 7.6f : pos - 26.4f - (Coaches - 2) * 23.9f - 12.5f;
-            cam.position = P(s, G + 3.1f);
-            cam.rotation = R(s) * Quaternion.Euler(0, dir > 0 ? 0 : 180, 0) * look * Quaternion.Euler(3, 0, 0);
+            double s = dir > 0 ? pos + 7.6 : pos - 26.4 - (Coaches - 2) * 23.9 - 12.5;
+            var turn = R(s) * Quaternion.Euler(0, dir > 0 ? 0 : 180, 0);
+            cab.SetPositionAndRotation(P(s, G + 3.1f), turn);
+            cam.position = cab.TransformPoint(new Vector3(0, 0.15f, -0.75f));
+            cam.rotation = turn * look * Quaternion.Euler(6, 0, 0);
         }
         else if (view == 2)
         {
@@ -951,15 +1219,7 @@ public class Game : MonoBehaviour
         GUI.matrix = Matrix4x4.Scale(new Vector3(k, k, 1));
         float w = Screen.width / k;
 
-        if (view == 1) // golden driver desk and window frame
-        {
-            Fill(new Rect(0, 610, w, 110), Ink);
-            GUI.DrawTexture(new Rect(0, 596, w, 16), goldBar);
-            GUI.DrawTexture(new Rect(0, 0, w, 12), goldBar);
-            GUI.DrawTexture(new Rect(0, 0, 18, 600), goldBar);      // window pillars at the sides,
-            GUI.DrawTexture(new Rect(w - 18, 0, 18, 600), goldBar); // not across the track
-        }
-        else if (view == 2) // golden trim inside the coach
+        if (view == 2) // golden trim inside the coach
         {
             GUI.DrawTexture(new Rect(0, 0, w, 14), goldBar);
             GUI.DrawTexture(new Rect(0, 706, w, 14), goldBar);
@@ -972,7 +1232,8 @@ public class Game : MonoBehaviour
         int next = dir > 0 ? stops.Length - 1 : 0;
         if (dir > 0) { for (int i = stops.Length - 1; i >= 0; i--) if (stops[i] > pos + 30) next = i; }
         else { for (int i = 0; i < stops.Length; i++) if (stops[i] < pos - 30) next = i; }
-        float left = Mathf.Max(0, (stops[next] - pos) * dir);
+        float left = (float)System.Math.Max(0, (stops[next] - pos) * dir);
+        float done = (float)(pos / Route);
 
         GUI.Box(new Rect(24, 22, 420, 150), GUIContent.none, panel);
         GUI.DrawTexture(new Rect(36, 36, 122, 122), logo);
@@ -988,9 +1249,9 @@ public class Game : MonoBehaviour
         // line map: a dot for every station and a white marker for the train
         var bar = new Rect(board.x + 30, board.y + 90, bw - 60, 6);
         Fill(bar, GoldDeep);
-        Fill(new Rect(bar.x, bar.y, bar.width * pos / Route, bar.height), Gold);
+        Fill(new Rect(bar.x, bar.y, bar.width * done, bar.height), Gold);
         foreach (float st in stops) Fill(new Rect(bar.x + bar.width * st / Route - 5, bar.y - 4, 10, 14), Gold);
-        Fill(new Rect(bar.x + bar.width * pos / Route - 5, bar.y - 9, 10, 24), Color.white);
+        Fill(new Rect(bar.x + bar.width * done - 5, bar.y - 9, 10, 24), Color.white);
 
         if (GUI.Button(new Rect(w - 250, 30, 220, 90), "CAMERA", camStyle))
         {
@@ -1004,6 +1265,7 @@ public class Game : MonoBehaviour
         if (GUI.Button(new Rect(w - 250, 242, 220, 90), dir > 0 ? "FORWARD >>" : "<< REVERSE", dirStyle)) dir = -dir;
         GUI.enabled = true;
         if (GUI.Button(new Rect(w - 250, 348, 220, 90), "TIME " + warp + "x", timeStyle)) warp = warp >= 8 ? 1 : warp * 2;
+        if (left > 900 && GUI.Button(new Rect(w - 250, 454, 220, 90), "SKIP >>", camStyle)) Skip(next);
         if (view == 0)
         {
             if (GUI.Button(new Rect(30, 200, 100, 90), "+", zoomStyle)) orbitDist = Mathf.Max(10, orbitDist * 0.8f);
@@ -1030,8 +1292,8 @@ public class Game : MonoBehaviour
             }
             else
             {
-                lookX = Mathf.Clamp(lookX + d.x * 0.15f, view == 1 ? -90 : -180, view == 1 ? 90 : 180);
-                lookY = Mathf.Clamp(lookY + d.y * 0.1f, -25, 30);
+                lookX = Mathf.Clamp(lookX + d.x * 0.15f, -180, 180);
+                lookY = Mathf.Clamp(lookY + d.y * 0.1f, -25, 40);
             }
         }
     }
