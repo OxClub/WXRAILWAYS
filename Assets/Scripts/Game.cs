@@ -40,6 +40,7 @@ public class Game : MonoBehaviour
     const float Tile = 34.86f;
     const int Tiles = 28;
     class Part { public Vector3[] v; public Vector2[] uv; public int[] tri; public Material mat; }
+    class Prop { public Mesh mesh; public Material[] mats; }
     Part[] parts;
     readonly Mesh[,] tileMesh = new Mesh[Tiles, 3];
     readonly int[] tileAt = new int[Tiles];
