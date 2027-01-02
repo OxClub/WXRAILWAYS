@@ -387,6 +387,126 @@ public class Game : MonoBehaviour
             hill.localScale = new Vector3(Rand(rnd, 170, 220), Rand(rnd, 60, 150), Rand(rnd, 260, 330));
         }
     }
+    void Paint(Transform t, Material m) { t.GetComponent<Renderer>().sharedMaterial = m; }
+
+    // value noise that repeats every "cells" steps, so the texture has no visible seams
+    static float Noise(float x, float y, int cells)
+    {
+        int xi = (int)x, yi = (int)y;
+        float tx = x - xi, ty = y - yi;
+        tx = tx * tx * (3 - 2 * tx); ty = ty * ty * (3 - 2 * ty);
+        return Mathf.Lerp(Mathf.Lerp(Hash(xi % cells, yi % cells), Hash((xi + 1) % cells, yi % cells), tx),
+                          Mathf.Lerp(Hash(xi % cells, (yi + 1) % cells), Hash((xi + 1) % cells, (yi + 1) % cells), tx), ty);
+    }
+    static float Hash(int x, int y)
+    {
+        float v = Mathf.Sin(x * 127.1f + y * 311.7f) * 43758.55f;
+        return v - Mathf.Floor(v);
+    }
+
+    // grass / soil texture made in code: big patches, small patches and grain
+    Material Textured(Color a, Color b, float tiling)
+    {
+        const int n = 256;
+        var tex = new Texture2D(n, n, TextureFormat.RGB24, true) { wrapMode = TextureWrapMode.Repeat, anisoLevel = 8 };
+        var rnd = new System.Random(3);
+        var px = new Color[n * n];
+        for (int y = 0; y < n; y++)
+            for (int x = 0; x < n; x++)
+            {
+                float big = Noise(x * 5f / n, y * 5f / n, 5), mid = Noise(x * 19f / n, y * 19f / n, 19);
+                float grain = (float)rnd.NextDouble();
+                var c = Color.Lerp(a, b, Mathf.Clamp01((big - 0.35f) * 1.8f));
+                px[y * n + x] = c * (0.78f + mid * 0.28f + grain * 0.18f);
+            }
+        tex.SetPixels(px);
+        tex.Apply();
+        var m = new Material(baseMat) { color = Color.white, mainTexture = tex, enableInstancing = true };
+        m.SetFloat("_Glossiness", 0.05f);
+        m.mainTextureScale = new Vector2(tiling, tiling);
+        return m;
+    }
+
+    static float Rand(System.Random r, float a, float b) { return a + (float)r.NextDouble() * (b - a); }
+
+    // trees, palms, bushes, grass and rocks: "Ultimate Nature Pack" by Quaternius (CC0)
+    class Prop { public Mesh mesh; public Material[] mats; }
+    readonly Dictionary<string, Prop> props = new Dictionary<string, Prop>();
+
+    // one shared mesh per model, so thousands of copies stay cheap
+    Prop Model(string model)
+    {
+        Prop prop;
+        if (!props.TryGetValue(model, out prop))
+        {
+            var parts = LoadModel(model);
+            var join = new CombineInstance[parts.Count];
+            var mats = new Material[parts.Count];
+            for (int i = 0; i < parts.Count; i++)
+            {
+                join[i] = new CombineInstance { mesh = parts[i].mesh, transform = Matrix4x4.identity };
+                mats[i] = parts[i].mat;
+                mats[i].SetFloat("_Glossiness", 0.05f);
+            }
+            var mesh = new Mesh { indexFormat = UnityEngine.Rendering.IndexFormat.UInt32 };
+            mesh.CombineMeshes(join, false, true);
+            props[model] = prop = new Prop { mesh = mesh, mats = mats };
+        }
+        return prop;
+    }
+
+    Transform Spawn(string kind, string model, Vector3 p, float angle, float scale)
+    {
+        var prop = Model(model);
+        var t = Node(kind, p, Quaternion.Euler(0, angle, 0));
+        t.localScale = Vector3.one * scale;
+        t.gameObject.AddComponent<MeshFilter>().sharedMesh = prop.mesh;
+        t.gameObject.AddComponent<MeshRenderer>().sharedMaterials = prop.mats;
+        return t;
+    }
+
+    // flat photo cut-outs: two crossed cards (trees, grass) or one card that turns to the camera (groves)
+    Transform Card(string kind, string picture, Vector3 p, float angle, float width, float height, int cards)
+    {
+        Prop prop;
+        string key = picture + cards;
+        if (!props.TryGetValue(key, out prop))
+        {
+            var v = new List<Vector3>();
+            var uv = new List<Vector2>();
+            var tri = new List<int>();
+            for (int c = 0; c < cards; c++)
+            {
+                var side = Quaternion.Euler(0, c * 180f / cards, 0) * Vector3.right * 0.5f;
+                int n = v.Count;
+                v.Add(-side); v.Add(-side + Vector3.up); v.Add(side + Vector3.up); v.Add(side);
+                uv.Add(new Vector2(0, 0)); uv.Add(new Vector2(0, 1)); uv.Add(new Vector2(1, 1)); uv.Add(new Vector2(1, 0));
+                tri.AddRange(new[] { n, n + 1, n + 2, n, n + 2, n + 3, n, n + 2, n + 1, n, n + 3, n + 2 }); // both faces
+            }
+            var mesh = new Mesh();
+            mesh.SetVertices(v);
+            mesh.SetUVs(0, uv);
+            mesh.SetTriangles(tri, 0);
+            var normals = new Vector3[v.Count];
+            for (int i = 0; i < normals.Length; i++) normals[i] = Vector3.up; // same light on both faces
+            mesh.normals = normals;
+            mesh.RecalculateBounds();
+            var tex = Resources.Load<Texture2D>(picture);
+            tex.wrapMode = TextureWrapMode.Clamp;
+            var mat = new Material(Resources.Load<Material>("Cutout")) { mainTexture = tex, enableInstancing = true };
+            props[key] = prop = new Prop { mesh = mesh, mats = new[] { mat } };
+        }
+        var t = Node(kind, p, Quaternion.Euler(0, angle, 0));
+        t.localScale = new Vector3(width, height, width);
+        t.gameObject.AddComponent<MeshFilter>().sharedMesh = prop.mesh;
+        t.gameObject.AddComponent<MeshRenderer>().sharedMaterials = prop.mats;
+        return t;
+    }
+
+    void Tree(Vector3 p, float s, System.Random rnd) { Card("tree", "leaftree" + rnd.Next(1, 4), p, rnd.Next(360), 7.5f * s, 7.5f * s, 2); }
+
+    void Palm(Vector3 p, System.Random rnd) { Spawn("palm", "palm" + rnd.Next(1, 4), p, rnd.Next(360), Rand(rnd, 0.8f, 1.15f)); }
+
     void BuildBridge()
     {
         for (int b = 0; b < Bridges.GetLength(0); b++)
@@ -428,62 +548,21 @@ public class Game : MonoBehaviour
     }
 
     // simple passenger built from basic shapes, merged into one mesh per colour set
-    Prop Person(Color shirt, Color lower, Color skin, bool sari)
-    {
-        var shapes = new Dictionary<PrimitiveType, Mesh>();
-        foreach (var type in new[] { PrimitiveType.Cube, PrimitiveType.Sphere, PrimitiveType.Cylinder })
-        {
-            var g = GameObject.CreatePrimitive(type);
-            shapes[type] = g.GetComponent<MeshFilter>().sharedMesh;
-            Destroy(g);
-        }
-        var groups = new Dictionary<Color, List<CombineInstance>>();
-        System.Action<PrimitiveType, Color, Vector3, Vector3> add = (type, c, p, size) =>
-        {
-            if (!groups.ContainsKey(c)) groups[c] = new List<CombineInstance>();
-            groups[c].Add(new CombineInstance { mesh = shapes[type], transform = Matrix4x4.TRS(p, Quaternion.identity, size) });
-        };
-        foreach (int d in new[] { -1, 1 })
-        {
-            if (!sari) add(PrimitiveType.Cube, lower, new Vector3(d * 0.11f, 0.43f, 0), new Vector3(0.17f, 0.86f, 0.19f));
-            add(PrimitiveType.Cube, shirt, new Vector3(d * 0.28f, 1.17f, 0), new Vector3(0.1f, 0.6f, 0.13f));
-        }
-        if (sari) add(PrimitiveType.Cylinder, shirt, new Vector3(0, 0.46f, 0), new Vector3(0.42f, 0.46f, 0.32f));
-        add(PrimitiveType.Cube, shirt, new Vector3(0, 1.19f, 0), new Vector3(0.44f, 0.64f, 0.25f));
-        add(PrimitiveType.Sphere, skin, new Vector3(0, 1.67f, 0), new Vector3(0.27f, 0.3f, 0.27f));
-        add(PrimitiveType.Sphere, Dark, new Vector3(0, 1.77f, -0.03f), new Vector3(0.29f, 0.18f, 0.29f));
-        var join = new List<CombineInstance>();
-        var mat = new List<Material>();
-        foreach (var pair in groups)
-        {
-            var one = new Mesh();
-            one.CombineMeshes(pair.Value.ToArray(), true, true);
-            join.Add(new CombineInstance { mesh = one, transform = Matrix4x4.identity });
-            mat.Add(M(pair.Key));
-        }
-        var mesh = new Mesh();
-        mesh.CombineMeshes(join.ToArray(), false, true);
-        return new Prop { mesh = mesh, mats = mat.ToArray() };
-    }
-
     List<Prop> people;
-
     void Crowd(float z)
     {
+        // people: "Ultimate Modular Men / Women" by Quaternius (CC0), arms lowered
         if (people == null)
         {
-            var skin = C(165, 115, 80);
-            people = new List<Prop> {
-                Person(C(230, 230, 235), C(40, 45, 70), skin, false), Person(C(60, 120, 190), C(45, 45, 50), C(140, 95, 65), false),
-                Person(C(190, 50, 60), C(190, 50, 60), skin, true), Person(C(40, 140, 100), C(40, 140, 100), C(150, 105, 75), true),
-                Person(C(235, 165, 40), C(235, 235, 230), skin, false), Person(C(130, 60, 140), C(130, 60, 140), skin, true) };
+            people = new List<Prop>();
+            for (int i = 1; i <= 9; i++) people.Add(Model("person" + i));
         }
         var rnd = new System.Random((int)z);
         var group = new GameObject("crowd");
         group.transform.SetParent(transform, false);
         crowds.Add(group);
         crowdAt.Add(z);
-        for (int i = 0; i < 80; i++)
+        for (int i = 0; i < 56; i++)
         {
             float s = z + Rand(rnd, -95f, 95f);
             float x = rnd.Next(3) == 0 ? Rand(rnd, -11f, -8.6f) : Rand(rnd, -6.4f, -3.2f); // keep clear of the pillars
@@ -495,6 +574,7 @@ public class Game : MonoBehaviour
             t.localScale = Vector3.one * Rand(rnd, 0.9f, 1.05f);
             t.GetComponent<MeshFilter>().sharedMesh = prop.mesh;
             t.GetComponent<MeshRenderer>().sharedMaterials = prop.mats;
+            t.GetComponent<MeshRenderer>().shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
             if (i % 4 < 2 && i % 8 < 4) walkers.Add(new Walker { t = t, s = s, x = x, phase = Rand(rnd, 0, 6f), pace = Rand(rnd, 0.1f, 0.18f) });
         }
     }
@@ -622,15 +702,30 @@ public class Game : MonoBehaviour
             if (cars[1].GetChild(i) != outsideShell) cars[1].GetChild(i).SetParent(outsideShell, false);
         inside = new GameObject("inside").transform;
         inside.SetParent(cars[1], false);
-        Place(inside, LoadModel("coach"), 2.75f, CoachWide);
+        // seats: "trains compartments" by ROY, CC BY (recoloured, rails and bogies removed)
+        Place(inside, LoadModel("cabin"), 2.57f, 1);
+        var wine = C(112, 30, 44);
+        var cream = C(246, 232, 190);
+        var sand = C(226, 200, 140);
+        Box(inside, new Vector3(0, 1.47f, 0), new Vector3(3.3f, 0.06f, 23), wine);   // floor
+        Box(inside, new Vector3(0, 4.71f, 0), new Vector3(3.3f, 0.06f, 23), cream);  // ceiling
+        foreach (float x in new[] { -1.64f, 1.64f })
+        {
+            Box(inside, new Vector3(x, 4.29f, 0), new Vector3(0.06f, 0.8f, 23), sand); // above the windows
+            Box(inside, new Vector3(x, 1.77f, 0), new Vector3(0.06f, 0.6f, 23), sand); // below the windows
+        }
+        foreach (float x in new[] { -0.6f, 0.6f }) // ceiling light strips
+            Box(inside, new Vector3(x, 4.66f, 0), new Vector3(0.15f, 0.04f, 22), Color.white);
+        foreach (var part in inside.GetComponentsInChildren<Renderer>())
+            part.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off; // keeps the coach bright
         inside.gameObject.SetActive(false);
         coachLight = new GameObject("coachLights");
         coachLight.transform.SetParent(cars[1], false);
-        foreach (float z in new[] { -5f, 3f })
+        foreach (float z in new[] { -7f, 0f, 7f })
         {
             var l = new GameObject("lamp").AddComponent<Light>();
             l.transform.SetParent(coachLight.transform, false);
-            l.transform.localPosition = new Vector3(0.5f, 3.9f, z);
+            l.transform.localPosition = new Vector3(0, 3.9f, z);
             l.range = 12;
             l.intensity = 0.9f;
             l.color = new Color(1f, 0.85f, 0.55f);
@@ -693,7 +788,7 @@ public class Game : MonoBehaviour
         if (pos < Route - 600) arrived = false;
 
         // people on the platforms
-        for (int i = 0; i < crowds.Count; i++) crowds[i].SetActive(Mathf.Abs(pos - crowdAt[i]) < 600);
+        for (int i = 0; i < crowds.Count; i++) crowds[i].SetActive(Mathf.Abs(pos - crowdAt[i]) < 350);
         foreach (var w in walkers)
         {
             if (!w.t.gameObject.activeInHierarchy) continue;
@@ -755,7 +850,7 @@ public class Game : MonoBehaviour
         }
         else if (view == 2)
         {
-            cam.position = cars[1].TransformPoint(new Vector3(0.5f, 3.1f, -7.5f));
+            cam.position = cars[1].TransformPoint(new Vector3(0, 3.35f, -6f));
             cam.rotation = cars[1].rotation * look;
         }
         else
