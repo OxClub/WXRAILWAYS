@@ -295,6 +295,88 @@ public class Game : MonoBehaviour
     // distance from the first line for something on the left (-1) or right (+1) of both lines
     static float Beside(int side, float d) { return side > 0 ? TrackGap + d : -d; }
 
+    // Shared helpers used by the procedural scenery builder.
+    static float Rand(System.Random rnd, float min, float max)
+    {
+        return min + (float)rnd.NextDouble() * (max - min);
+    }
+
+    void Paint(Transform target, Material material)
+    {
+        if (target == null || material == null) return;
+        var renderer = target.GetComponent<Renderer>();
+        if (renderer != null) renderer.sharedMaterial = material;
+    }
+
+    Material Textured(Color tint, Color fallback, float gloss)
+    {
+        var material = new Material(baseMat != null ? baseMat : new Material(Shader.Find("Standard")));
+        material.color = tint;
+        material.SetFloat("_Glossiness", gloss);
+        return material;
+    }
+
+    Transform Spawn(string objectName, string resourceName, Vector3 position, float yaw, float scale)
+    {
+        // Scenery resources are optional: use a simple primitive if an asset is absent.
+        GameObject prefab = Resources.Load<GameObject>(resourceName);
+        GameObject instance;
+        if (prefab != null) instance = Instantiate(prefab);
+        else
+        {
+            PrimitiveType primitive = objectName == "rock" ? PrimitiveType.Sphere : PrimitiveType.Cube;
+            instance = GameObject.CreatePrimitive(primitive);
+            var renderer = instance.GetComponent<Renderer>();
+            if (renderer != null) renderer.sharedMaterial = M(objectName == "rock" ? Steel : objectName == "hill" ? Soil : Cream);
+        }
+        instance.name = objectName;
+        instance.transform.SetParent(holder != null ? holder : transform, true);
+        instance.transform.position = position;
+        instance.transform.rotation = Quaternion.Euler(0, yaw, 0);
+        instance.transform.localScale *= scale;
+        return instance.transform;
+    }
+
+    Transform Card(string objectName, string textureName, Vector3 position, float yaw, float width, float height, float depth)
+    {
+        var card = Box(holder != null ? holder : transform, position, new Vector3(width, height, depth), Leaf, PrimitiveType.Quad);
+        card.name = objectName;
+        card.rotation = Quaternion.Euler(0, yaw, 0);
+        var texture = Resources.Load<Texture2D>(textureName);
+        if (texture != null)
+        {
+            var material = new Material(baseMat) { color = Color.white, mainTexture = texture };
+            material.SetFloat("_Glossiness", 0f);
+            Paint(card, material);
+        }
+        return card;
+    }
+
+    void Tree(Vector3 position, float scale, System.Random rnd)
+    {
+        var root = new GameObject("tree").transform;
+        root.SetParent(holder != null ? holder : transform, true);
+        root.position = position;
+        root.localScale = Vector3.one * scale;
+        Box(root, new Vector3(0, 2.2f, 0), new Vector3(0.55f, 4.4f, 0.55f), Trunk);
+        Box(root, new Vector3(0, 5.2f, 0), new Vector3(3.2f, 3.2f, 3.2f), rnd.Next(2) == 0 ? Leaf : Leaf2, PrimitiveType.Sphere);
+    }
+
+    void Palm(Vector3 position, System.Random rnd)
+    {
+        var root = new GameObject("palm").transform;
+        root.SetParent(holder != null ? holder : transform, true);
+        root.position = position;
+        float height = Rand(rnd, 5.5f, 8f);
+        Box(root, new Vector3(0, height / 2, 0), new Vector3(0.35f, height, 0.35f), Trunk, PrimitiveType.Cylinder);
+        for (int i = 0; i < 7; i++)
+        {
+            float angle = i * (360f / 7f);
+            var leaf = Box(root, new Vector3(0, height, 0), new Vector3(0.22f, 0.12f, Rand(rnd, 2.4f, 3.5f)), Leaf, PrimitiveType.Cube);
+            leaf.localRotation = Quaternion.Euler(25, angle, 0);
+        }
+    }
+
     void BuildChunk(int k)
     {
         var rnd = new System.Random(7000 + k);
